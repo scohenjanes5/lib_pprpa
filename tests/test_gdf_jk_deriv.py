@@ -17,8 +17,7 @@ pytestmark = pytest.mark.skipif(
     not _gpu4pyscf_available(), reason="GPU4PySCF CUDA device is unavailable")
 
 
-@pytest.fixture(scope="module")
-def engine():
+def _make_engine(basis):
     from pyscf.pbc import df, dft, gto
     from lib_pprpa.grad.pprpa_gamma_gdf_gpu import _GDFDerivativeEngine, make_gpu_gdf_mf
 
@@ -27,7 +26,7 @@ def engine():
     cell.atom = [("H", (0.03, -0.02, 0.01)), ("H", (1.45, 0.2, -0.1))]
     cell.a = np.diag([5.0, 5.2, 5.4])
     cell.unit = "Bohr"
-    cell.basis = "gth-dzvp"
+    cell.basis = basis
     cell.pseudo = "gth-pbe"
     cell.ke_cutoff = 40.0
     cell.precision = 1e-8
@@ -49,6 +48,18 @@ def engine():
     mf.e_tot = 0.0
     mf.converged = True
     return _GDFDerivativeEngine(make_gpu_gdf_mf(mf))
+
+
+@pytest.fixture(scope="module")
+def engine():
+    return _make_engine("gth-dzvp")
+
+
+@pytest.fixture(scope="module")
+def engine_d():
+    # a d shell: the sorted Cartesian AOs of the integrals differ from the spherical ones
+    return _make_engine({"H": [[0, [1.3, 1.0]], [0, [0.35, 1.0]], [1, [0.9, 1.0]],
+                               [2, [1.1, 1.0]]]})
 
 
 def _separate(engine, dm, hermi, j_factor, k_factor, exxdiv):
@@ -107,3 +118,33 @@ def test_fit_from_cderi_matches_integrals(engine, hybrid):
     de, sigma = ejk_derivatives(engine.opt, terms, with_df=engine.gpu_mf.with_df, **kw)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
     np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
+
+
+@pytest.mark.parametrize("exxdiv", [None, "ewald"])
+@pytest.mark.parametrize("cderi", [False, True])
+@pytest.mark.parametrize("which", ["engine", "engine_d"])
+def test_cross_term_matches_full_rank_difference(request, which, cderi, exxdiv):
+    """The hybrid reference terms J(D+P) - J(P) + K(D+P) - K(P) as J-only terms plus K(D) and
+    the D/P cross term, for a low-rank D: same nuclear and strain derivatives."""
+    from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
+    eng = request.getfixturevalue(which)
+    t, p = _densities(eng.gpu_mf.cell.nao)[:2]
+    d = t - p
+    k = 0.25
+    kw = dict(omega=0.0, linear_dep_threshold=eng.linear_dep_threshold,
+              with_df=eng.gpu_mf.with_df if cderi else None)
+    ref, ref_sigma = ejk_derivatives(
+        eng.opt, [(t, 1, 1.0, k, exxdiv, 1.0), (p, 1, 1.0, k, exxdiv, -1.0)], **kw)
+    de, sigma = ejk_derivatives(
+        eng.opt, [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
+                  (d, 1, 0.0, k, exxdiv, 1.0)],
+        cross_terms=[(d, p, k, exxdiv, 1.0)], **kw)
+    np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
+    np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
+    # the exchange part alone, so a K error is not hidden under the larger Coulomb part
+    ref_k = ejk_derivatives(
+        eng.opt, [(t, 1, 0.0, k, exxdiv, 1.0), (p, 1, 0.0, k, exxdiv, -1.0)], **kw)[0]
+    de_k = ejk_derivatives(eng.opt, [(d, 1, 0.0, k, exxdiv, 1.0)],
+                           cross_terms=[(d, p, k, exxdiv, 1.0)], **kw)[0]
+    assert abs(ref_k).max() > 1e-6
+    np.testing.assert_allclose(de_k, ref_k, rtol=0, atol=1e-9 * max(1.0, abs(ref_k).max()))

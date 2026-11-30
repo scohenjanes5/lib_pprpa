@@ -151,12 +151,14 @@ class _GDFDerivativeEngine:
             cell, with_df.auxcell, _guess_omega(cell), kmesh).build()
         self.linear_dep_threshold = with_df.linear_dep_threshold
 
-    def jk_sum(self, terms, release_cderi=False):
+    def jk_sum(self, terms, cross_terms=(), release_cderi=False):
         """Derivative of ``sum weight*(j_factor*E_J - k_factor/2*E_K)`` per atom over
         ``terms`` of (dm, hermi, j_factor, k_factor, exxdiv, weight), dm (nao, nao) symmetric
-        for hermi=1 or antisymmetric for hermi=2 (no Coulomb part), with one pass of every
-        integral (``gdf_jk_deriv.ejk_derivatives``).  ``release_cderi`` frees the device rows
-        of a tiered cderi once the densities' fit is read from it."""
+        for hermi=1 or antisymmetric for hermi=2 (no Coulomb part), plus the exchange cross
+        parts ``weight*(-k_factor/2) Tr[dm K(dm2)]`` of ``cross_terms`` (dm, dm2, k_factor,
+        exxdiv, weight) with a low-rank dm, with one pass of every integral
+        (``gdf_jk_deriv.ejk_derivatives``).  ``release_cderi`` frees the device rows of a
+        tiered cderi once the densities' fit is read from it."""
         nao = self.gpu_mf.cell.nao
         for dm, hermi, j_factor, *_ in terms:
             if hermi not in (1, 2):
@@ -165,6 +167,9 @@ class _GDFDerivativeEngine:
                 raise ValueError("an antisymmetric density has no Coulomb contribution")
             if dm.shape != (nao, nao):
                 raise ValueError(f"GDF derivative density must be ({nao}, {nao})")
+        for dm, dm2, *_ in cross_terms:
+            if dm.shape != (nao, nao) or dm2.shape != (nao, nao):
+                raise ValueError(f"GDF derivative densities must be ({nao}, {nao})")
         # the GPU reference's GDF keeps its cderi: the densities' fit is read from it
         with_df = self.gpu_mf.with_df
         if getattr(with_df, '_cderi', None) is None:
@@ -172,7 +177,7 @@ class _GDFDerivativeEngine:
         release_cderi = (release_cderi and with_df is not None
                          and isinstance(with_df._cderi[0], TieredCderi))
         return np.asarray(ejk_derivatives(
-            self.opt, terms, omega=0.0,
+            self.opt, terms, cross_terms, omega=0.0,
             linear_dep_threshold=self.linear_dep_threshold, with_df=with_df,
             release_cderi=release_cderi)[0])
 
@@ -251,9 +256,15 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     stop_clock('Calculate hcore derivative')
 
     # All reference-density Coulomb/exchange terms use the same GDF metric as
-    # the ppRPA operator.  Q(D+P)-Q(P) isolates Q(D)+the D/P cross derivative.
-    terms = [(tg, 1, 1.0, hybrid, mf.exxdiv, 1.0),
-             (pg, 1, 1.0, hybrid, mf.exxdiv, -1.0)]
+    # the ppRPA operator.  J(D+P)-J(P) isolates J(D)+the D/P cross derivative; the hybrid
+    # exchange K(D+P)-K(P) is K(D) plus the D/P cross term, so no exchange term carries the
+    # full-rank relaxed density on both sides.
+    terms = [(tg, 1, 1.0, 0.0, None, 1.0),
+             (pg, 1, 1.0, 0.0, None, -1.0)]
+    cross_terms = []
+    if hybrid != 0:
+        terms.append((dg, 1, 0.0, hybrid, mf.exxdiv, 1.0))
+        cross_terms.append((dg, pg, hybrid, mf.exxdiv, 1.0))
 
     # Pair-density exchange.  GPU4PySCF's GDF derivative is the derivative of
     # -(k_factor/4) Tr[D K(D)].  k_factor=2 therefore has the ppRPA magnitude;
@@ -267,7 +278,8 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
         terms.append((xs, 1, 0.0, 2.0, None, -1.0))
     # one pass of the three-center derivative integrals for all of them
     start_clock('Calculate GDF Coulomb and exchange derivatives')
-    de += gdf_deriv.jk_sum(terms, release_cderi=pprpa_grad.release_cderi_device)
+    de += gdf_deriv.jk_sum(terms, cross_terms,
+                           release_cderi=pprpa_grad.release_cderi_device)
     stop_clock('Calculate GDF Coulomb and exchange derivatives')
 
     # XC potential skeleton and its response to the relaxed density.  This

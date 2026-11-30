@@ -5,8 +5,9 @@ Copyright 2025-2026 The PySCF Developers.
 
 ``ejk_derivatives`` below is a multi-density counterpart of gpu4pyscf's
 ``_get_ejk_derivatives`` (and of ``_get_ej_derivatives`` for its Coulomb-only terms).  The
-pp-RPA GDF gradient needs ``Q(D+P) - Q(P)`` of the reference Coulomb (and hybrid exchange)
-energy and the exchange energy of the pair density, and upstream evaluates each of them with
+pp-RPA GDF gradient needs ``J(D+P) - J(P)`` of the reference Coulomb energy, ``K(D+P) - K(P)``
+of its hybrid exchange and the exchange energy of the pair density, and upstream evaluates each
+of them with
 every integral anew: the 3c2e integrals that fit the density, the 2c2e metric and its
 derivative, the long-range Fourier terms and the short-range 3c2e derivative integrals.  On the
 63-atom NV cell (gth-dzvp, naux 5292, B200) those are three calls of 48, 48 and 66 s.
@@ -23,6 +24,10 @@ Differences from upstream ``_get_ejk_derivatives``
 * A list of terms ``(dm, hermi, j_factor, k_factor, exxdiv, weight)`` instead of one density.
   A Coulomb term is fitted directly, ``metric @ (P|dm)``, instead of through the trace of its
   exchange factors, so Coulomb-only densities need no factorisation.
+* Exchange cross terms ``(dm, dm2, k_factor, exxdiv, weight)``, the part
+  ``-k/2 Tr[dm K(dm2)]`` of the exchange of ``dm + dm2``: ``K(D+P) - K(P) = K(D) + cross(D, P)``.
+  With ``dm = R w R^T`` low rank, every piece is linear in the fit ``(P|p R_i)``, naux nao r
+  numbers, where the exchange of the full-rank ``D + P`` needs (naux, nao, nao) blocks.
 * The short-range weight is symmetrised once for all terms, ``W + W^T``.  Upstream doubles a
   symmetric (``hermi=1``) weight and symmetrises an antisymmetric (``hermi=2``) one; for a
   symmetric weight the two are the same.
@@ -60,7 +65,7 @@ from lib_pprpa.gpu_mem import free_bytes
 __all__ = ['ejk_derivatives']
 
 
-def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
+def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None,
                     linear_dep_threshold=LINEAR_DEP_THR, with_df=None, release_cderi=False):
     '''Nuclear (natm, 3) and strain (3, 3) derivatives of
     sum_t weight_t * (j_factor_t E_J[dm_t] - k_factor_t/2 E_K[dm_t]) per cell, each term as
@@ -69,6 +74,9 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
 
     terms : iterable of (dm, hermi, j_factor, k_factor, exxdiv, weight); dm a real (nao, nao)
         density, symmetric for hermi=1, antisymmetric for hermi=2 (no Coulomb energy).
+    cross_terms : iterable of (dm, dm2, k_factor, exxdiv, weight), the derivative of
+        weight * (-k_factor/2) Tr[dm K(dm2)], the cross part of the exchange term of dm + dm2;
+        dm and dm2 real symmetric, dm low rank (it is factorised).
     with_df : a built gpu4pyscf GDF object of the same cell, auxiliary basis and metric
         threshold whose cderi L = C^T (raw|pq) is stored.  The fit of the densities, metric
         applied, is then read from it (C L.dm, C a^T L b, :func:`lib_pprpa.gpu_gdf.cderi_fit`)
@@ -106,29 +114,46 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             factor_r = (factor_l if factor_r is None
                         else cell.apply_C_dot(factor_r, axis=0))
             kterms.append((factor_l, factor_r, weight * k_factor, dm, exxdiv))
-    if not jterms and not kterms:
+    # exchange cross terms, dm = R w R^T: (R in the original and in the sorted AO order, w,
+    # R w in the sorted AO order, weight * k_factor, dm, dm2, exxdiv)
+    xterms = []
+    for dm, dm2, k_factor, exxdiv, weight in cross_terms:
+        if k_factor * weight == 0:
+            continue
+        dm = cp.asarray(dm, dtype=np.float64)
+        rf, rw = factorize_dm(dm, 1)            # rf orthonormal, rw = rf w
+        if rf.shape[1] == 0:
+            continue
+        xterms.append((rf, cell.apply_C_dot(rf, axis=0), cp.einsum('pi,pi->i', rf, rw),
+                       cell.apply_C_dot(rw, axis=0), weight * k_factor, dm,
+                       cp.asarray(dm2, dtype=np.float64), exxdiv))
+    if not jterms and not kterms and not xterms:
         return np.zeros((cell.natm, 3)), np.zeros((3, 3))
     nocc2 = sum(fl.shape[1]**2 for fl, *_ in kterms)
     noccmax = max([fl.shape[1] for fl, *_ in kterms], default=1)
     nj = len(jterms)
+    # the cross terms' fits (P|p R_i) are kept in the original AO order, nao_orig rows
+    nao_orig = cell.cell.nao
+    nxr = sum(rf.shape[1] for rf, *_ in xterms)
+    rxmax = max([rf.shape[1] for rf, *_ in xterms], default=0)
 
     pair_addresses = int3c2e_opt.pair_and_diag_indices(
         cart=True, original_ao_order=False)[0]
     # AOs of the sorted cell, the basis of the integrals
-    nao = kterms[0][0].shape[0] if kterms else jterms[0][0].shape[0]
+    nao = (kterms[0][0] if kterms else xterms[0][1] if xterms else jterms[0][0]).shape[0]
     i_addr, j_addr = divmod(pair_addresses, nao)
     nao_pair = len(pair_addresses)
     aux_loc = auxcell.ao_loc
     naux = int(aux_loc[-1])
 
     mem_free = free_bytes()
-    mem_avail = mem_free - naux*nocc2*8 - nao**2*8*(nj+1)
+    mem_avail = mem_free - naux*(nocc2 + nao_orig*nxr)*8 - nao**2*8*(nj+1)
     batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
     assert batch_size < POOL_SIZE
-    blksize = max(1, min(naux, int(mem_avail*.4/(nao**2*2*8))//8*8))
+    blksize = max(1, min(naux, int(mem_avail*.4/((nao**2 + nao*rxmax)*2*8))//8*8))
     log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d, '
-               '%d Coulomb and %d exchange terms', mem_free*1e-9, nao_pair, naux,
-               batch_size, blksize, nj, len(kterms))
+               '%d Coulomb, %d exchange and %d exchange cross terms', mem_free*1e-9, nao_pair,
+               naux, batch_size, blksize, nj, len(kterms), len(xterms))
 
     jdms = cp.stack([dm.ravel() for dm, _ in jterms]) if nj else None
     precision = auxcell.precision * 1e-6
@@ -163,7 +188,7 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
     def g_block_size():
         mem_avail = free_bytes()
         Gsize = (max(nao**2, naux) + max(nao*noccmax, naux) + naux + nao_pair
-                 + nao**2 + noccmax**2)
+                 + nao**2 + noccmax**2 + 2*nao*rxmax)
         Gblksize = min(int(mem_avail*.8//(Gsize*16))//32*32, ngrids)
         if Gblksize < 1:
             raise RuntimeError('Insufficient GPU memory for GDF Fourier buffers')
@@ -181,6 +206,10 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         tmp = contract('pqG,pi->iqG', pqG, factor_r)
         return contract('iqG,qj->ijG', tmp, factor_l)
 
+    def lam_r(pqG, factor):
+        # C^T (pq|G) factor: the product's sorted AO rows to the original order, (nao_orig, r, G)
+        return cell.apply_CT_dot(contract('pqG,qi->piG', pqG, factor), axis=0)
+
     if with_df is None:
         # 0th-order integrals: the SR 3c2e fit, j2c and the LR fit, then the metric
         eval_j3c, _, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
@@ -188,6 +217,7 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         # SR 3c2e: (P|dm) of the Coulomb terms and (P|l_i r_j) of the exchange terms
         rho = cp.zeros((nj, naux))
         j3c_oo = [cp.empty((naux, fl.shape[1], fl.shape[1])) for fl, *_ in kterms]
+        qt = [cp.empty((naux, nao_orig, rf.shape[1])) for rf, *_ in xterms]
         aux0 = aux1 = 0
         j3c_full = cp.zeros((nao, nao, blksize))
         buf = cp.empty((batch_size, nao_pair))
@@ -203,6 +233,9 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
                 for (factor_l, factor_r, *_), oo in zip(kterms, j3c_oo):
                     tmp = contract('pqr,pi->iqr', j3c, factor_r)
                     contract('iqr,qj->rij', tmp, factor_l, out=oo[aux0:aux1])
+                for (_, rf_s, *_), q in zip(xterms, qt):
+                    q[aux0:aux1] = cell.apply_CT_dot(
+                        contract('pqr,qi->rpi', j3c, rf_s), axis=1)
         j3c_full = buf = eval_j3c = j3c = tmp = compressed = None
         t0 = log.timer_debug1('contract dm', *t0)
 
@@ -220,6 +253,8 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
                 rho += rhoG.dot(auxGw.T)
             for (factor_l, factor_r, *_), oo in zip(kterms, j3c_oo):
                 contract('rG,ijG->rij', auxGw, ij_g(pqG, factor_l, factor_r), beta=1, out=oo)
+            for (_, rf_s, *_), q in zip(xterms, qt):
+                contract('rG,piG->rpi', auxGw, lam_r(pqG, rf_s), beta=1, out=q)
         pqG = auxG = auxGw = rhoG = None
 
 
@@ -234,6 +269,7 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         j2c = aux_coeff = solve_j2c = None
         # the metric acts on the auxiliary index only: transform the exchange blocks in place
         dm_oo = [_aux_apply(metric, oo, out=oo) for oo in j3c_oo]
+        qt = [_aux_apply(metric, q, out=q) for q in qt]
         auxvec = rho.dot(metric.T)          # fitted Coulomb densities, (nj, naux)
         metric = rho = j3c_oo = None
     else:
@@ -242,21 +278,31 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             auxcell, None, 0, int3c2e_opt.omega, linear_dep_threshold)[0][0])
         if aux_coeff.shape[0] != naux:
             raise ValueError("with_df's auxiliary basis is not the integrals' one")
-        rho_df, blocks = cderi_fit(with_df, jdms_orig, kpairs_orig, verbose=verbose)
+        # a cross term's fit is the half transform L R
+        rho_df, blocks = cderi_fit(with_df, jdms_orig,
+                                   kpairs_orig + [(None, rf) for rf, *_ in xterms],
+                                   verbose=verbose)
         if release_cderi:
             with_df._cderi[0].release_device()
         if rho_df.shape[1] != aux_coeff.shape[1]:
             raise ValueError('with_df: its cderi was fitted with another metric truncation')
         auxvec = rho_df.dot(aux_coeff.T)
         rho_df = None
-        dm_oo = [_aux_apply(aux_coeff, blk) for blk in blocks]
-        blocks = aux_coeff = None
+        fitted = []
+        for i in range(len(blocks)):
+            fitted.append(_aux_apply(aux_coeff, blocks[i]))
+            blocks[i] = None
+        dm_oo, qt = fitted[:len(kterms)], fitted[len(kterms):]
+        blocks = fitted = aux_coeff = None
         t0 = log.timer_debug1('fit from the cderi', *t0)
     jw = cp.asarray([w for _, w in jterms])
 
     dm_aux = contract('ti,tj->ij', auxvec * jw[:,None], auxvec) if nj else cp.zeros((naux, naux))
     for (*_, wk, _, _), oo in zip(kterms, dm_oo):
         contract('rij,sji->rs', oo, oo, alpha=-.5*wk, beta=1, out=dm_aux)
+    # cross terms: -wk Tr[D Q_r dm2 Q_s]; their fits become Y_r = dm2 (Q_r R) afterwards
+    for (_, _, ew, _, wk, _, dm2, _), q in zip(xterms, qt):
+        _cross_fit(q, dm2, ew, -wk, dm_aux)
     ejk, sigma = int2c2e_opt.energy_derivatives(dm_aux, omega=-int3c2e_opt.omega)
     ejk = cp.asarray(-ejk)
     sigma = cp.asarray(-sigma)
@@ -290,6 +336,8 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             contract('rji,ijG->rG', oo, ijG, -.5*wk, 1, out=dm_auxG)
             ijGs.append(ijG)
         ijG = ijGs = None
+        for (_, _, _, rw_s, wk, *_), y in zip(xterms, qt):
+            contract('rpi,piG->rG', y, lam_r(pqG, rw_s), -wk, 1, out=dm_auxG)
         dm_auxG = dm_auxG.view(np.complex128)
 
         auxG = ft_ao.ft_ao(auxcell, Gv[p0:p1]).T
@@ -326,7 +374,12 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             dm_ooG = oo.reshape(naux, nocc*nocc).T.dot(auxG_conj).reshape(nocc, nocc, nGv*2)
             tmp = contract('jiG,qi->jqG', dm_ooG, factor_r)
             contract('jqG,pj->pqG', tmp, factor_l, -.5*wk, 1, out=dm_vG)
-        dm_ooG = tmp = auxG = auxG_conj = None
+        for (_, _, _, rw_s, wk, *_), y in zip(xterms, qt):
+            # -wk/2 (A + A^T), A = R w U(G)^T, U(G) = sum_r Y_r (r|G) in the sorted AO order
+            u = cell.apply_C_dot(contract('rpi,rG->piG', y, auxG_conj), axis=0)
+            contract('pi,qiG->pqG', rw_s, u, -.5*wk, 1, out=dm_vG)
+            contract('qi,piG->pqG', rw_s, u, -.5*wk, 1, out=dm_vG)
+        dm_ooG = tmp = u = auxG = auxG_conj = None
         err = libpbc.PBC_ft_aopair_ek_deriv(
             ctypes.cast(ejk_lr.data.ptr, ctypes.c_void_p),
             ctypes.cast(sigma_lr.data.ptr, ctypes.c_void_p),
@@ -395,6 +448,9 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             for (factor_l, factor_r, wk, *_), oo in zip(kterms, dm_oo):
                 tmp = contract('rji,qj->iqr', oo[aux0:aux1], factor_l)
                 contract('iqr,pi->pqr', tmp, factor_r, -.5*wk, 1, out=w)
+            for (_, _, _, rw_s, wk, *_), y in zip(xterms, qt):
+                tmp = cell.apply_C_dot(y[aux0:aux1], axis=1)
+                contract('pi,rqi->pqr', rw_s, tmp, -wk, 1, out=w)
             w += w.transpose(1, 0, 2)
             cp.take(w.reshape(-1, dk), pair_addresses, axis=0, out=compressed[:,k0:k1])
             w = tmp = None
@@ -434,7 +490,9 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
     sigma = sigma.get()
 
     # Ewald correction of the exchange terms with exxdiv='ewald'
-    ewald = [(wk, dm) for _, _, wk, dm, exxdiv in kterms if exxdiv == 'ewald']
+    # a cross term's density D S D' + D' S D is the D/D' part of (D + D') S (D + D')
+    ewald = ([(wk, dm, None) for _, _, wk, dm, exxdiv in kterms if exxdiv == 'ewald']
+             + [(wk, dm, dm2) for *_, wk, dm, dm2, exxdiv in xterms if exxdiv == 'ewald'])
     if ewald and (cell.dimension == 3 or
                   (cell.dimension == 2 and cell.low_dim_ft_type != 'inf_vacuum')):
         s0 = int1e.int1e_ovlp(cell)
@@ -442,9 +500,13 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         kpts = np.zeros((1, 3))
         weighted_coulG_at_G0 = madelung(cell, kpts, omega=-omega)
         exx_0, exx_1 = aft_jk._exxdiv_ewald_strain_deriv(cell.cell, kpts, -omega)
-        for wk, dm in ewald:
+        for wk, dm, dm2 in ewald:
             k_dm = contract('pq,qr->pr', dm, s0)
-            k_dm = contract('pr,rs->ps', k_dm, dm)
+            if dm2 is None:
+                k_dm = contract('pr,rs->ps', k_dm, dm)
+            else:
+                k_dm = contract('pr,rs->ps', k_dm, dm2)
+                k_dm = k_dm + k_dm.T
             # s1 and k_dm are in the original AO order: contract with the original cell
             ejk += (contract_h1e_dm(cell.cell, s1, k_dm, hermi=1)
                     * (.5 * wk * weighted_coulG_at_G0))
@@ -453,6 +515,20 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             sigma -= fac * exx_1 * ek_G0
             sigma -= 2 * fac * exx_0 * int1e.ovlp_strain_deriv(cell.cell, k_dm, kpts)
     return ejk, sigma
+
+
+def _cross_fit(q, dm2, ew, alpha, dm_aux):
+    '''dm_aux[r, s] += alpha sum_pi q[r, p, i] ew[i] (dm2 q[s])[p, i] over the fits q (naux,
+    nao, r) of a cross term, then q[r] <- dm2 q[r] in place, in slices within the free memory.'''
+    naux, nao, r = q.shape
+    q_f = q.reshape(naux, nao * r)
+    step = min(naux, max(1, int(free_bytes()*.4 // (nao*r*8))))
+    for s0, s1 in lib.prange(0, naux, step):
+        y = contract('pq,sqi->spi', dm2, q[s0:s1])
+        y *= ew
+        dm_aux[:, s0:s1] += alpha * q_f.dot(y.reshape(s1 - s0, nao * r).T)
+    for s0, s1 in lib.prange(0, naux, step):
+        q[s0:s1] = contract('pq,sqi->spi', dm2, q[s0:s1])
 
 
 def _aux_apply(m, blk, out=None):

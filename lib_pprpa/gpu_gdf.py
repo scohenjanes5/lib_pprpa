@@ -240,7 +240,8 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
     L = C^T (raw|pq) of a built gpu4pyscf Gamma-point GDF object ``gpu_df`` in one pass.
 
     dms : (nj, nao, nao) symmetric densities in the original AO order.
-    pairs : [(a, b)] of (nao, ra) and (nao, rb) matrices in the original AO order.
+    pairs : [(a, b)] of (nao, ra) and (nao, rb) matrices in the original AO order; a None
+        stands for the identity (ra = nao, the half transform L_P b).
     Kwargs:
         max_memory : device bytes the blocks may fill (default: the free device memory).
     Returns:
@@ -253,10 +254,10 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
     nao = gpu_df.cell.nao
     dms = cp.asarray(dms, dtype=np.float64).reshape(-1, nao * nao)
     nj = dms.shape[0]
-    pairs = [(cp.asarray(a, dtype=np.float64), cp.asarray(b, dtype=np.float64))
-             for a, b in pairs]
+    pairs = [(None if a is None else cp.asarray(a, dtype=np.float64),
+              cp.asarray(b, dtype=np.float64)) for a, b in pairs]
     rho = cp.zeros((nj, naux))
-    blocks = [cp.empty((naux, a.shape[1], b.shape[1])) for a, b in pairs]
+    blocks = [cp.empty((naux, nao if a is None else a.shape[1], b.shape[1])) for a, b in pairs]
     rb_max = max([b.shape[1] for _, b in pairs], default=0)
     # per function besides its cderi row and slab: the half-transformed slab of one pair
     for p0, p1, blk in _cderi_blocks(gpu_df, 8 * nao * rb_max, max_memory, 'GDF fit from cderi',
@@ -264,7 +265,10 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
         if nj:
             rho[:, p0:p1] = dms.dot(blk.reshape(p1 - p0, nao * nao).T)
         for (a, b), out in zip(pairs, blocks):
-            cp.matmul(a.T, cp.matmul(blk, b), out=out[p0:p1])
+            if a is None:
+                cp.matmul(blk, b, out=out[p0:p1])
+            else:
+                cp.matmul(a.T, cp.matmul(blk, b), out=out[p0:p1])
     log.timer('GDF fit from cderi', *t0)
     return rho, blocks
 
