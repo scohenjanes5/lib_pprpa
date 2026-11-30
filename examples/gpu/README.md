@@ -186,8 +186,8 @@ export LD_LIBRARY_PATH=$CU/lib:$SP/cutensor/lib:$LD_LIBRARY_PATH
 - The RKS CPHF/Z-vector solve uses `gpu_response.fused_response` (J inside the
   fxc pass) for LDA/GGA and native `KRKS.gen_response(singlet=None, hermi=1)`
   otherwise; both cache the XC kernel once for all response applications.  The
-  ppRPA-specific nuclear XC-gradient skeleton remains in
-  `lib_pprpa.grad.grad_utils_gpu_pbc`.
+  nuclear XC derivative is traced against the densities on the grid
+  (`lib_pprpa.grad.xc_deriv_gpu`), on the fused response's cached kernel.
 - The example uses the **AO-direct** GPU Davidson (library-only). At large active
   spaces the **MO-eri** path (GPU FFT ao2mo + batched `use_eri` contraction) is
   much faster — that is the path used for the NV-center production runs.
