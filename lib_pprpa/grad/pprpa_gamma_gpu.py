@@ -48,6 +48,7 @@ from lib_pprpa.grad import pprpa_gamma as _cpu
 from lib_pprpa.grad.grad_utils import get_xy_full
 from lib_pprpa.grad.grad_utils_gpu_pbc import _contract_xc_kernel as _cxk_gpu
 from lib_pprpa.gpu_emulation import emulation_available, fp64_emulation
+from lib_pprpa.gpu_gdf_response import gdf_jk
 from lib_pprpa.gpu_mem import pooled
 from lib_pprpa.gpu_pairing_force import (pair_exchange, pair_potential_lowrank,
                                          pairing_k_force_lowrank)
@@ -66,6 +67,20 @@ def _fused_applies(kmf):
             and ni._xc_type(kmf.xc) in ('LDA', 'GGA') and not ni.libxc.is_hybrid_xc(kmf.xc))
 
 
+def _gdf_fused_applies(kmf):
+    '''``fused_response`` with ``gpu_gdf_response.gdf_jk`` covers this KRKS: KNumInt on uniform
+    grids, a Gamma GDF with its cderi, LDA/GGA and their global hybrids.'''
+    from gpu4pyscf.pbc.df.df import GDF
+    from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
+    from gpu4pyscf.pbc.dft.numint import KNumInt
+    ni = kmf._numint
+    return (type(ni) is KNumInt and isinstance(kmf.grids, UniformGrids)
+            and type(kmf.with_df) is GDF and kmf.with_df._cderi is not None
+            and kmf.j_engine is None and kmf.rsjk is None
+            and ni._xc_type(kmf.xc) in ('LDA', 'GGA')
+            and abs(ni.rsh_and_hybrid_coeff(kmf.xc)[0]) < 1e-12)
+
+
 def _aftdf(cell, kpts):
     """AFTDF set up for energy-gradient J/K (FFTDF lacks get_k_e1)."""
     from gpu4pyscf.pbc.df.aft import AFTDF
@@ -79,8 +94,10 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
 
     LDA/GGA on the uniform-grid KNumInt with FFTDF J run as ``gpu_response.fused_response``
     (J inside the fxc pass, and with ``ket`` only V @ ket, the columns the CPHF iterations
-    use); everything else (hybrids, MGGA, GDF, other integrators) runs gpu4pyscf's
-    ``KRKS.gen_response``.  Both cache the XC kernel once.  ``vresp(dm, ket=None)``:
+    use); with a Gamma GDF (and its global hybrids) J and K come from one pass over its cderi
+    per call (``gpu_gdf_response.gdf_jk``); everything else (FFTDF hybrids, MGGA, other
+    integrators) runs gpu4pyscf's ``KRKS.gen_response``.  Both cache the XC kernel once.
+    ``vresp(dm, ket=None, cross=None)``, dm (nao, nao) or a stack (n, nao, nao):
     NumPy in -> NumPy out, CuPy in -> CuPy out.  With
     ``emulate`` the response runs under cuBLAS's ``performant`` fp64 emulation where the
     device gains from it (``gpu_emulation``).
@@ -128,28 +145,33 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     strategy = 'performant' if emulate and emulation_available('performant') else None
     if _fused_applies(kmf):
         respond = fused_response(cell, kmf)
+    elif _gdf_fused_applies(kmf):
+        respond = fused_response(cell, kmf, jk=gdf_jk(kmf))
     else:
         native_vresp = kmf.gen_response(singlet=None, hermi=1)
 
-        def respond(dmg, ket=None):
-            v = native_vresp(dmg.reshape(1, 1, nao, nao))[0, 0]
+        def respond(dmg, ket=None, cross=None):
+            v = native_vresp(dmg.reshape(-1, 1, nao, nao))[:, 0].reshape(dmg.shape)
             return v if ket is None else v @ ket
 
-    def vresp(dm, ket=None):
+    def vresp(dm, ket=None, cross=None):
         # Return CuPy when handed CuPy so a device-resident CPHF loop can avoid
         # round-tripping the (nao, nao) matrices through the host every
         # iteration.  NumPy in -> NumPy out, unchanged, for every other caller.
         want_device = isinstance(dm, cp.ndarray)
         dmg = cp.asarray(dm)
-        if dmg.shape != (nao, nao):
+        if dmg.shape[-2:] != (nao, nao) or dmg.ndim not in (2, 3):
             raise ValueError(
-                f"Gamma CPHF response expects ({nao}, {nao}); got {dmg.shape}")
+                f"Gamma CPHF response expects ({nao}, {nao}) or a stack; got {dmg.shape}")
         with fp64_emulation(strategy):
-            v = respond(dmg, None if ket is None else cp.asarray(ket))
+            v = respond(dmg, None if ket is None else cp.asarray(ket),
+                        None if cross is None else cp.asarray(cross))
         return v if want_device else cp.asnumpy(v)
 
     vresp.accepts_device_arrays = True
     vresp.accepts_ket = True
+    vresp.accepts_cross = True
+    vresp.accepts_stack = True
     return vresp
 
 
