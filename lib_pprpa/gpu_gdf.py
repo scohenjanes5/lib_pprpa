@@ -235,7 +235,7 @@ def cderi_pair_factors(gpu_df, mo_act, nocc, max_memory=None, verbose=None):
 
 
 
-def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
+def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None, out=None):
     '''The density fit the GDF energy derivatives need, from the compressed AO cderi
     L = C^T (raw|pq) of a built gpu4pyscf Gamma-point GDF object ``gpu_df`` in one pass.
 
@@ -244,9 +244,11 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
         stands for the identity (ra = nao, the half transform L_P b).
     Kwargs:
         max_memory : device bytes the blocks may fill (default: the free device memory).
+        out : per pair a CuPy array (n >= naux, ra, rb) whose rows [:naux] take the block.
     Returns:
         rho (nj, naux) with rho[t, P] = sum_pq L[P, pq] dms[t, p, q], and per pair a CuPy
-        array (naux, ra, rb) of a^T L_P b, both in the cderi's auxiliary basis.
+        array (naux, ra, rb) of a^T L_P b (``out``'s if given), both in the cderi's auxiliary
+        basis.
     '''
     log = logger.new_logger(gpu_df.cell, verbose)
     t0 = log.init_timer()
@@ -257,7 +259,13 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
     pairs = [(None if a is None else cp.asarray(a, dtype=np.float64),
               cp.asarray(b, dtype=np.float64)) for a, b in pairs]
     rho = cp.zeros((nj, naux))
-    blocks = [cp.empty((naux, nao if a is None else a.shape[1], b.shape[1])) for a, b in pairs]
+    shapes = [(nao if a is None else a.shape[1], b.shape[1]) for a, b in pairs]
+    if out is None:
+        blocks = [cp.empty((naux,) + s) for s in shapes]
+    else:
+        if any(o.shape[0] < naux or o.shape[1:] != s for o, s in zip(out, shapes)):
+            raise ValueError(f'cderi_fit: out must hold ({naux}, ra, rb) per pair')
+        blocks = [o[:naux] for o in out]
     rb_max = max([b.shape[1] for _, b in pairs], default=0)
     # per function besides its cderi row and slab: the half-transformed slab of one pair
     for p0, p1, blk in _cderi_blocks(gpu_df, 8 * nao * rb_max, max_memory, 'GDF fit from cderi',

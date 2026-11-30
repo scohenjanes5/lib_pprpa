@@ -278,22 +278,23 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
             auxcell, None, 0, int3c2e_opt.omega, linear_dep_threshold)[0][0])
         if aux_coeff.shape[0] != naux:
             raise ValueError("with_df's auxiliary basis is not the integrals' one")
-        # a cross term's fit is the half transform L R
-        rho_df, blocks = cderi_fit(with_df, jdms_orig,
-                                   kpairs_orig + [(None, rf) for rf, *_ in xterms],
-                                   verbose=verbose)
+        # the blocks hold naux rows, so C applies in place to the fit's leading rows; a cross
+        # term's fit is the half transform L R
+        blocks = ([cp.empty((naux, fl.shape[1], fl.shape[1])) for fl, *_ in kterms]
+                  + [cp.empty((naux, nao_orig, rf.shape[1])) for rf, *_ in xterms])
+        rho_df = cderi_fit(with_df, jdms_orig, kpairs_orig + [(None, rf) for rf, *_ in xterms],
+                           verbose=verbose, out=blocks)[0]
         if release_cderi:
             with_df._cderi[0].release_device()
         if rho_df.shape[1] != aux_coeff.shape[1]:
             raise ValueError('with_df: its cderi was fitted with another metric truncation')
         auxvec = rho_df.dot(aux_coeff.T)
         rho_df = None
-        fitted = []
-        for i in range(len(blocks)):
-            fitted.append(_aux_apply(aux_coeff, blocks[i]))
-            blocks[i] = None
-        dm_oo, qt = fitted[:len(kterms)], fitted[len(kterms):]
-        blocks = fitted = aux_coeff = None
+        nfit = aux_coeff.shape[1]
+        for blk in blocks:
+            _aux_apply(aux_coeff, blk[:nfit], out=blk)
+        dm_oo, qt = blocks[:len(kterms)], blocks[len(kterms):]
+        blocks = aux_coeff = None
         t0 = log.timer_debug1('fit from the cderi', *t0)
     jw = cp.asarray([w for _, w in jterms])
 
@@ -533,7 +534,7 @@ def _cross_fit(q, dm2, ew, alpha, dm_aux):
 
 def _aux_apply(m, blk, out=None):
     '''out[:, i] = m @ blk[:, i] over the auxiliary (leading) index of blk (n, ni, nj), in
-    slices of i within the free memory; ``out`` may be ``blk`` itself when m is square.'''
+    slices of i within the free memory; ``blk`` may be ``out`` itself or its leading rows.'''
     ni, nj = blk.shape[1], blk.shape[2]
     if out is None:
         out = cp.empty((m.shape[0], ni, nj))

@@ -148,3 +148,20 @@ def test_cross_term_matches_full_rank_difference(request, which, cderi, exxdiv):
                            cross_terms=[(d, p, k, exxdiv, 1.0)], **kw)[0]
     assert abs(ref_k).max() > 1e-6
     np.testing.assert_allclose(de_k, ref_k, rtol=0, atol=1e-9 * max(1.0, abs(ref_k).max()))
+
+
+def test_aux_apply_in_place_on_leading_rows(monkeypatch):
+    """C (naux, nfit) applied in place to a block whose leading nfit rows hold the fit, the
+    truncated-metric case of the cderi fit, over several slices."""
+    import cupy as cp
+    from lib_pprpa.grad import gdf_jk_deriv
+    rng = np.random.default_rng(5)
+    m = rng.standard_normal((7, 5))
+    fit = rng.standard_normal((5, 4, 3))
+    ref = np.einsum('uv,vij->uij', m, fit)
+    out = cp.empty((7, 4, 3))
+    out[:5] = cp.asarray(fit)
+    # two i per slice
+    monkeypatch.setattr(gdf_jk_deriv, "free_bytes", lambda: int(7 * 3 * 8 * 2 / .4) + 1)
+    gdf_jk_deriv._aux_apply(cp.asarray(m), out[:5], out=out)
+    np.testing.assert_allclose(out.get(), ref, rtol=0, atol=1e-13)
