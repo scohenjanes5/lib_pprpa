@@ -90,6 +90,10 @@ def test_gdf_response_matches_gen_response(xc, exxdiv):
     ref = cp.asnumpy(native(cp.asarray(dms).reshape(-1, 1, nao, nao))[:, 0])
 
     _check(vresp(sym), ref[:2])
+    # the relaxed density's non-CPHF responses: one stacked call equals separate calls
+    stack = vresp(dms, ket=o)
+    for got, d in zip(stack, dms):
+        _check(got, vresp(d, ket=o))
     _check(vresp(sym[0]), ref[0])
     _check(vresp(sym, ket=o), ref[:2] @ o)
     # the CPHF form twice: the first call with a ket keeps L_P ket, the next ones use it

@@ -74,3 +74,21 @@ def test_make_gpu_vresp_routes():
         vresp = make_gpu_vresp(cell, mf, emulate=False)
         ref = vresp(dm) @ o
         np.testing.assert_allclose(vresp(dm, ket=o), ref, rtol=0, atol=1e-10 * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("xc", ("lda,vwn", "pbe", "pbe0"))
+def test_make_gpu_vresp_stack_matches_separate_calls(xc):
+    """A stack of three densities in one call (the relaxed density's non-CPHF responses) equals
+    three calls, on the full matrix and on the occupied ket."""
+    from lib_pprpa.grad.pprpa_gamma_gpu import make_gpu_vresp
+    cell, mf = _diamond("pbe")
+    mf.xc = xc
+    o, v, t, dm = _trial(mf)
+    dms = np.stack([dm, dm @ dm, o @ o.T])
+    vresp = make_gpu_vresp(cell, mf, emulate=False)
+    assert vresp.accepts_stack
+    for ket in (None, o):
+        got = vresp(dms, ket=ket)
+        for g, d in zip(got, dms):
+            ref = vresp(d, ket=ket)
+            np.testing.assert_allclose(g, ref, rtol=0, atol=1e-10 * np.abs(ref).max())
