@@ -59,6 +59,15 @@ change.
 - Other roots of the same Davidson need only their own
   `Gradients(mp, mf, mult, istate)`, with no second SCF or Davidson.
 
+The pair-space operator of the MO-eri path is the longest stage of a large
+force, and `gpu_ao2mo_pair_operator(..., chkdir=)` makes it resumable: the
+operator rows of every finished ao2mo strip go to one file each in `chkdir`,
+written while the next strips run, and a rerun with the same cell, orbitals,
+mesh, multiplicity and `rows` reads them instead of building them again (any
+`pair_blk` or device list).  The directory is keyed on those inputs and raises
+for another operator, so it serves one geometry: remove it once the Davidson
+has its roots, and give each geometry its own.
+
 ## MO-eri version (`pbc_pprpa_gamma_opt_nv_gpu.py`) — what it additionally needs
 
 The AO-direct contraction rebuilds the pairing kernel from the AOs every Davidson
