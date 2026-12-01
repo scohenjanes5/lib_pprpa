@@ -35,7 +35,7 @@ from gpu4pyscf.pbc.df.int3c2e import POOL_SIZE, SRInt3c2eOpt
 from gpu4pyscf.pbc.df.rsdf_builder import (_guess_omega, _precontract_j2c_aux_coeff,
                                            _weighted_coulG_kpts)
 
-from lib_pprpa.gpu_mem import empty_pinned, free_bytes, plan_budget
+from lib_pprpa.gpu_mem import empty_pinned, free_bytes, pack_offset, plan_budget
 from lib_pprpa.pprpa_eri_gpu import gdf_pair_factors
 
 __all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_pair_factors',
@@ -220,13 +220,14 @@ def cderi_pair_factors(gpu_df, mo_act, nocc, max_memory=None, verbose=None):
     naux = _cderi(gpu_df, 'cderi_pair_factors').shape[0]
     C = cp.asarray(mo_act, dtype=np.float64)
     n = C.shape[1]
-    F = None
+    nvir = n - nocc
+    # allocated before the blocks, whose plan takes the free memory
+    F = {key: cp.empty((npq, naux)) for key, npq in
+         (('vv', pack_offset(nvir)), ('oo', pack_offset(nocc)), ('ov', nocc * nvir))}
     # per function besides its cderi row and slab: its factor and the gathered pairs
     for p0, p1, blk in _cderi_blocks(gpu_df, 16 * n * n, max_memory,
                                      'GDF pair factors from cderi', log):
         part = gdf_pair_factors(_mo_transform(blk, C), nocc)
-        if F is None:
-            F = {key: cp.empty((Fk.shape[0], naux)) for key, Fk in part.items()}
         for key, Fk in part.items():
             F[key][:, p0:p1] = Fk
         part = None
