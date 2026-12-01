@@ -76,7 +76,8 @@ def gdf_jk(kmf):
 
     def blocks(q0, q1, unpack):
         '''(p0, p1, packed rows, unpacked slabs or None) over the cderi rows [q0, q1).'''
-        per_row = 8 * (npair + 2 * nao * nao) if unpack else 8 * npair
+        # a host block is read while the caller still holds the last one: two packed blocks
+        per_row = 8 * (2 * npair + 2 * nao * nao) if unpack else 16 * npair
         nb = min(q1 - q0, plan_budget(free_bytes()) // per_row)
         if q1 > q0 and nb < 1:
             raise MemoryError('GDF response: no room for one cderi row')
