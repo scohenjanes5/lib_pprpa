@@ -17,17 +17,20 @@ KS references in three-dimensional cells.
 from __future__ import annotations
 
 import copy
-import inspect
 
 import cupy as cp
 import numpy as np
 
 from lib_pprpa.grad import pprpa_gamma as _cpu
+from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
 from lib_pprpa.grad.grad_utils import get_xy_full
 from lib_pprpa.grad.grad_utils_gpu_pbc import relaxed_xc_gradient as _xcg_gpu
 from lib_pprpa.grad.hcore_contracted import hcore_deriv_contracted
 from lib_pprpa.grad.pprpa import make_rdm1_relaxed_warm
 from lib_pprpa.grad.pprpa_gamma_gpu import make_gpu_vresp
+from lib_pprpa.gpu_gdf import TieredCderi
+from lib_pprpa.gpu_mem import pooled
+from lib_pprpa.pprpa_util import start_clock, stop_clock
 from lib_pprpa.pbc_gdf import validate_gdf_context, validate_gdf_mf
 
 
@@ -129,34 +132,17 @@ def make_gpu_gdf_mf(mf, gpu_df=None, gpu_grids=None):
 
 
 class _GDFDerivativeEngine:
-    """One reusable GPU4PySCF three-center derivative engine."""
+    """One reusable GPU4PySCF three-center derivative engine (Gamma point)."""
 
     def __init__(self, gpu_mf):
-        from gpu4pyscf.pbc.df.grad.krhf import _jk_energy_per_atom
         from gpu4pyscf.pbc.df.int3c2e import SRInt3c2eOpt
         from gpu4pyscf.pbc.df.rsdf_builder import _guess_omega
         from gpu4pyscf.pbc.tools.k2gamma import kpts_to_kmesh
 
-        required = {
-            "hermi", "j_factor", "k_factor", "exxdiv", "omega",
-            "linear_dep_threshold",
-        }
-        try:
-            parameters = set(inspect.signature(_jk_energy_per_atom).parameters)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "cannot inspect GPU4PySCF's periodic GDF derivative API") from exc
-        if not callable(_jk_energy_per_atom) or not required.issubset(parameters):
-            missing = ", ".join(sorted(required - parameters))
-            raise RuntimeError(
-                "the installed GPU4PySCF does not provide the GDF derivative "
-                "interface required by ppRPA (including hermi=2); missing "
-                f"parameters: {missing or 'callable implementation'}. Install "
-                "the exact compatible GPU4PySCF revision documented in the "
-                "GDF validation report.")
-
         self.gpu_mf = gpu_mf
         self.kpts = np.asarray(gpu_mf.kpts).reshape(-1, 3)
+        if len(self.kpts) != 1 or abs(self.kpts).max() > 0:
+            raise NotImplementedError("the GDF derivative engine is Gamma-point only")
         with_df = gpu_mf.with_df
         cell = gpu_mf.cell
         kmesh = kpts_to_kmesh(
@@ -164,22 +150,36 @@ class _GDFDerivativeEngine:
         self.opt = SRInt3c2eOpt(
             cell, with_df.auxcell, _guess_omega(cell), kmesh).build()
         self.linear_dep_threshold = with_df.linear_dep_threshold
-        self._jk_energy_per_atom = _jk_energy_per_atom
 
-    def jk(self, dm, *, hermi, j_factor, k_factor, exxdiv=None):
-        """Derivative of ``j_factor*E_J - k_factor/2*E_K`` per atom."""
-        if hermi not in (1, 2):
-            raise ValueError("the periodic GDF derivative supports hermi=1 or 2")
-        if hermi == 2 and abs(j_factor) > 1e-15:
-            raise ValueError("an antisymmetric density has no Coulomb contribution")
-        dm = cp.asarray(dm)
+    def jk_sum(self, terms, cross_terms=(), release_cderi=False):
+        """Derivative of ``sum weight*(j_factor*E_J - k_factor/2*E_K)`` per atom over
+        ``terms`` of (dm, hermi, j_factor, k_factor, exxdiv, weight), dm (nao, nao) symmetric
+        for hermi=1 or antisymmetric for hermi=2 (no Coulomb part), plus the exchange cross
+        parts ``weight*(-k_factor/2) Tr[dm K(dm2)]`` of ``cross_terms`` (dm, dm2, k_factor,
+        exxdiv, weight) with a low-rank dm, with one pass of every integral
+        (``gdf_jk_deriv.ejk_derivatives``).  ``release_cderi`` frees the device rows of a
+        tiered cderi once the densities' fit is read from it."""
         nao = self.gpu_mf.cell.nao
-        if dm.shape != (nao, nao):
-            raise ValueError(f"GDF derivative density must be ({nao}, {nao})")
-        return np.asarray(self._jk_energy_per_atom(
-            self.opt, dm[None], self.kpts, hermi=hermi,
-            j_factor=j_factor, k_factor=k_factor, exxdiv=exxdiv,
-            omega=0.0, linear_dep_threshold=self.linear_dep_threshold))
+        for dm, hermi, j_factor, *_ in terms:
+            if hermi not in (1, 2):
+                raise ValueError("the periodic GDF derivative supports hermi=1 or 2")
+            if hermi == 2 and abs(j_factor) > 1e-15:
+                raise ValueError("an antisymmetric density has no Coulomb contribution")
+            if dm.shape != (nao, nao):
+                raise ValueError(f"GDF derivative density must be ({nao}, {nao})")
+        for dm, dm2, *_ in cross_terms:
+            if dm.shape != (nao, nao) or dm2.shape != (nao, nao):
+                raise ValueError(f"GDF derivative densities must be ({nao}, {nao})")
+        # the GPU reference's GDF keeps its cderi: the densities' fit is read from it
+        with_df = self.gpu_mf.with_df
+        if getattr(with_df, '_cderi', None) is None:
+            with_df = None
+        release_cderi = (release_cderi and with_df is not None
+                         and isinstance(with_df._cderi[0], TieredCderi))
+        return np.asarray(ejk_derivatives(
+            self.opt, terms, cross_terms, omega=0.0,
+            linear_dep_threshold=self.linear_dep_threshold, with_df=with_df,
+            release_cderi=release_cderi)[0])
 
 
 def grad_elec(pprpa_grad, xy, mult, atmlst=None):
@@ -227,6 +227,8 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
 
     p_mo, w_mo = make_rdm1_relaxed_warm(pprpa_grad, mf, xy, mult, vresp=vresp,
                                         pair_get_k=pair_get_k)
+    # the response and the pair exchange no longer read the cderi
+    vresp = pair_get_k = None
 
     w = mo @ w_mo @ mo.T - kg_cpu.make_rdm1e(
         kmf_cpu.mo_energy, kmf_cpu.mo_coeff, kmf_cpu.mo_occ)[0]
@@ -249,16 +251,20 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     # hcore_generator closure re-evaluates every AO on the full uniform mesh
     # for each atom; form the trace against the density once on the mesh and
     # contract it in reciprocal space instead.
+    start_clock('Calculate hcore derivative')
     de += hcore_deriv_contracted(cell, gpu_mf.kpts, tg)
+    stop_clock('Calculate hcore derivative')
 
     # All reference-density Coulomb/exchange terms use the same GDF metric as
-    # the ppRPA operator.  Q(D+P)-Q(P) isolates Q(D)+the D/P cross derivative.
-    de += gdf_deriv.jk(
-        tg, hermi=1, j_factor=1.0, k_factor=hybrid,
-        exxdiv=mf.exxdiv)
-    de -= gdf_deriv.jk(
-        pg, hermi=1, j_factor=1.0, k_factor=hybrid,
-        exxdiv=mf.exxdiv)
+    # the ppRPA operator.  J(D+P)-J(P) isolates J(D)+the D/P cross derivative; the hybrid
+    # exchange K(D+P)-K(P) is K(D) plus the D/P cross term, so no exchange term carries the
+    # full-rank relaxed density on both sides.
+    terms = [(tg, 1, 1.0, 0.0, None, 1.0),
+             (pg, 1, 1.0, 0.0, None, -1.0)]
+    cross_terms = []
+    if hybrid != 0:
+        terms.append((dg, 1, 0.0, hybrid, mf.exxdiv, 1.0))
+        cross_terms.append((dg, pg, hybrid, mf.exxdiv, 1.0))
 
     # Pair-density exchange.  GPU4PySCF's GDF derivative is the derivative of
     # -(k_factor/4) Tr[D K(D)].  k_factor=2 therefore has the ppRPA magnitude;
@@ -267,21 +273,28 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     xa = (xg - xg.T) * 0.5
     xs = (xg + xg.T) * 0.5
     if float(cp.max(cp.abs(xa))) > 1e-10:
-        de += gdf_deriv.jk(
-            xa, hermi=2, j_factor=0.0, k_factor=2.0, exxdiv=None)
+        terms.append((xa, 2, 0.0, 2.0, None, 1.0))
     if float(cp.max(cp.abs(xs))) > 1e-10:
-        de -= gdf_deriv.jk(
-            xs, hermi=1, j_factor=0.0, k_factor=2.0, exxdiv=None)
+        terms.append((xs, 1, 0.0, 2.0, None, -1.0))
+    # one pass of the three-center derivative integrals for all of them
+    start_clock('Calculate GDF Coulomb and exchange derivatives')
+    de += gdf_deriv.jk_sum(terms, cross_terms,
+                           release_cderi=pprpa_grad.release_cderi_device)
+    stop_clock('Calculate GDF Coulomb and exchange derivatives')
 
     # XC potential skeleton and its response to the relaxed density.  This
     # helper contains no Coulomb/exchange term; those are entirely GDF above.
     if is_ks:
+        start_clock('Calculate XC derivative')
         de += _xcg_gpu(gpu_mf, mf.xc, pg, dm0=dg)
+        stop_clock('Calculate XC derivative')
 
     # Pulay overlap and nonlocal pseudopotential terms.
+    start_clock('Calculate overlap and nonlocal PP derivatives')
     s1 = gpu_grad.get_ovlp(cell, gpu_mf.kpts)
     de += krhf_g.contract_h1e_dm(cell, s1, wg[None], hermi=1)
     de += vppnl_nuc_grad(cell, total[None], kpts=gpu_mf.kpts)
+    stop_clock('Calculate overlap and nonlocal PP derivatives')
 
     return de[list(atmlst)]
 
@@ -296,6 +309,10 @@ class Gradients(_cpu.Gradients):
         # evaluations does not rebuild them every time.
         self.gpu_df = gpu_df
         self.gpu_grids = gpu_grids
+        # A tiered gpu_df's device rows go to the GDF derivative pass once its last reader
+        # (the densities' fit) is done: its Fourier blocks need tens of GB at NV215.  That
+        # gpu_df then serves no other gradient; a caller reusing it sets this False.
+        self.release_cderi_device = True
         self.base = pprpa
         self.mol = mf.cell
         self.cell = mf.cell
@@ -307,7 +324,10 @@ class Gradients(_cpu.Gradients):
         self.de = None
 
     def grad_elec(self, xy, mult, atmlst):
-        return grad_elec(self, xy, mult, atmlst)
+        # the grid passes (CPHF response, hcore, Vxc) allocate blocks over gpu4pyscf's
+        # cudaMalloc threshold every iteration: pool them
+        with pooled():
+            return grad_elec(self, xy, mult, atmlst)
 
 
 Grad = Gradients
