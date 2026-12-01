@@ -11,7 +11,7 @@ Term -> gpu4pyscf primitive map (D=KS ref dm, P=relaxed corr dm, T=D+P,
 W=energy-weighted dm, X=pp-RPA 2-RDM amplitude density):
   hcore   : hcore_contracted.hcore_deriv_contracted(T)  (density on the mesh once)
   ovlp    : krhf_g.contract_h1e_dm(s1, W)            (note +=, W carries -dme0)
-  J ref   : polarization Q(T)-Q(P) via jk_energy_per_atom(j=1,sr=lr=0), FFTDF
+  J ref   : Q(T)-Q(P): KS in the XC pass (v_H on the same mesh), RHF jk_energy_per_atom
   hyb K   : Q(T)-Q(P) via jk_energy_per_atom(j=0,sr=hyb,lr=alpha), AFTDF  (hybrids)
   pairing : gpu_pairing_force.pairing_k_force_lowrank(C, M) for X = C M C^T, FFT
   Vxc     : Vxc'[D] traced with 2T, xc_deriv_gpu.xc_deriv_contracted (no skeletons)
@@ -82,7 +82,8 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     use); everything else (hybrids, MGGA, GDF, other integrators) runs gpu4pyscf's
     ``KRKS.gen_response``.  Both cache the XC kernel once.  ``vresp(dm, ket=None)``:
     NumPy in -> NumPy out, CuPy in -> CuPy out.  ``vresp.reference_xc`` is the fused
-    response's (vxc, fxc) of the reference density (``xc_deriv_contracted``), else None.  With
+    response's (rho, vxc, fxc) of the reference density (``xc_deriv_contracted``), else
+    None.  With
     ``emulate`` the response runs under cuBLAS's ``performant`` fp64 emulation where the
     device gains from it (``gpu_emulation``).
     """
@@ -252,11 +253,13 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     # goes on the mesh once instead of one (3, nao, nao) derivative per atom
     de += cp.asarray(hcore_deriv_contracted(cell, kpts, T))
 
-    # J reference via the polarization identity Q(D+P)-Q(P), batched (FFTDF).
-    eJ = krhf_g.jk_energy_per_atom(
-        kmf, cp.stack([Tg, Pg])[:, None], kpts, j_factor=1.0,
-        sr_factor=0.0, lr_factor=0.0, omega=0.0, exxdiv=None)
-    de += cp.asarray(eJ[0] - eJ[1])
+    if not is_ks:
+        # J reference via the polarization identity Q(D+P)-Q(P), batched (FFTDF); KS takes it
+        # in the XC pass below
+        eJ = krhf_g.jk_energy_per_atom(
+            kmf, cp.stack([Tg, Pg])[:, None], kpts, j_factor=1.0,
+            sr_factor=0.0, lr_factor=0.0, omega=0.0, exxdiv=None)
+        de += cp.asarray(eJ[0] - eJ[1])
 
     if abs(hyb) > 1e-12 or abs(alpha) > 1e-12:
         # hybrid reference exchange K (AFTDF) via the same polarization identity
@@ -270,9 +273,9 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
 
     de += cp.asarray(de_pairing)
 
-    # Vxc of D traced with 2T + fxc[P] traced with D, on the response's kernel
+    # Vxc + v_H of D traced with 2T, fxc[P] + v_H[P] traced with D, on the response's kernel
     if is_ks:
-        de += xc_deriv_contracted(kmf, Dg, Pg, xc_kernel=xc_kernel)
+        de += xc_deriv_contracted(kmf, Dg, Pg, xc_kernel=xc_kernel, coulomb=True)
     xc_kernel = None
 
     de = de.get()

@@ -7,12 +7,18 @@ over grid points of AO derivatives times weighted AOs, so their traces only need
 on the grid: per block, z = [D; P] ao gives rho[D], rho[P] and the potential terms, and the
 (3, nao, nao) skeletons are never formed (2 nao^2 x ngrid products for LDA, 4 for GGA).
 Uniform grids, LDA and GGA; the reference vxc and fxc may come from the CPHF response's cache.
+
+FFTDF J on the same mesh has the same two skeletons with the Hartree potential v_H[rho[D]] for
+Vxc and the Hartree kernel v_H[2 rho[P]] for fxc (``coulomb``): its nuclear derivative, that of
+Tr[(D + P) J[D + P]] / 2 - Tr[P J[P]] / 2, joins the pass after a value-only pass for rho[P].
 '''
 
 import numpy as np
 import cupy as cp
 from pyscf.lib import logger
 from gpu4pyscf.dft.numint import _scale_ao
+from gpu4pyscf.pbc import tools as gtools
+from gpu4pyscf.pbc.df.fft import FFTDF
 from gpu4pyscf.pbc.dft import numint as pbc_numint
 from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
 
@@ -36,7 +42,8 @@ _dot = cp.ReductionKernel('float64 a, float64 b', 'float64 y', 'a * b', 'a + b',
                           'pprpa_xc_dot')
 
 
-def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None):
+def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, coulomb=False, blksize=None,
+                        verbose=None):
     '''(natm, 3) CuPy: the nuclear derivative of E_xc[dm0] + dE_xc/dD[dm1] without grid
     response, i.e. for every atom a, sum over its AOs i and all j of
     2 Vxc'[x, i, j] (dm0 + dm1)[i, j] + fxc'[dm1][x, i, j] dm0[i, j].
@@ -44,9 +51,11 @@ def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None
     mf : gpu4pyscf Gamma-point KRKS on uniform grids (its grids and functional).
     dm0 : (nao, nao) real symmetric reference density (alpha + beta).
     dm1 : (nao, nao) real density response, symmetrised here.
-    xc_kernel : (vxc, fxc) of dm0 on ``mf.grids`` in ``block_loop(sort_grids=True)`` order,
-        (ncomp, ngrid) and (ncomp, ncomp, ngrid) as ``eval_xc_eff`` returns them
-        (``fused_response``'s ``reference_xc``); else libxc runs per block.
+    xc_kernel : (rho, vxc, fxc) of dm0 on ``mf.grids`` in ``block_loop(sort_grids=True)``
+        order, as ``cache_xc_kernel1`` returns them (``fused_response``'s ``reference_xc``);
+        else libxc runs per block.
+    coulomb : also the FFTDF J derivative of Tr[(D + P) J[D + P]] / 2 - Tr[P J[P]] / 2;
+        ``mf.with_df`` must be FFTDF on the mesh of ``mf.grids``.
     blksize : grid points per block, default from the free device memory.
     '''
     cell = mf.cell
@@ -76,7 +85,7 @@ def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None
         dm_pot = cp.hstack([2 * (dms[:nao] + dms[nao:]), dms[:nao]])
 
     if xc_kernel is not None:
-        vxc_all, fxc_all = xc_kernel
+        rho_ref, vxc_all, fxc_all = xc_kernel
         if vxc_all.size != ncomp * ngrid or fxc_all.size != ncomp * ncomp * ngrid:
             raise ValueError(f'xc_kernel: vxc ({ncomp}, {ngrid}) and fxc '
                              f'({ncomp}, {ncomp}, {ngrid})')
@@ -94,6 +103,12 @@ def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None
     idx = grids.argsort(tile=8)                  # block_loop(sort_grids=True) order
     coords = grids.coords[idx]
     weights = grids.weights[idx]
+    vh = None
+    if coulomb:
+        if type(mf.with_df) is not FFTDF or not np.array_equal(mf.with_df.mesh, grids.mesh):
+            raise ValueError('coulomb: FFTDF J on the mesh of the XC grid')
+        vh = _hartree(cell, grids, idx, coords, dms,
+                      None if xc_kernel is None else rho_ref.reshape(-1, ngrid)[0], blksize)
     opt = pbc_numint._GTOvalOpt(cell, _KPTS0, deriv=deriv)
     q = cp.zeros((3, nao))
     for g0 in range(0, ngrid, blksize):
@@ -116,6 +131,8 @@ def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None
         w = weights[g0:g1]
         # Vxc of D, and fxc of D times rho[P] (alpha + beta = 2 rho[P])
         wv = cp.stack([vxc * w, cp.einsum('yg,xyg->xg', 2 * rho[1], fxc) * w])
+        if vh is not None:
+            wv[:, 0] += vh[:, g0:g1] * w
         rho = None
         zd = z[0]                                # D ao
         zt = z[1]                                # 2 (D + P) ao
@@ -144,3 +161,28 @@ def xc_deriv_contracted(mf, dm0, dm1, xc_kernel=None, blksize=None, verbose=None
     de = cp.stack([-q[:, p0:p1].sum(axis=1) for p0, p1 in aoslices[:, 2:]])
     log.timer('xc_deriv_contracted', *t0)
     return de
+
+
+def _hartree(cell, grids, idx, coords, dms, rho_d, blksize):
+    '''(2, ngrid) v_H[rho[D]] and v_H[2 rho[P]] in block order; a value-only AO pass gives
+    rho[P], and rho[D] unless ``rho_d`` holds it.'''
+    nao = cell.nao
+    ngrid = len(idx)
+    need = dms if rho_d is None else dms[nao:]
+    rho = cp.empty((2, ngrid))
+    opt = pbc_numint._GTOvalOpt(cell, _KPTS0, deriv=0)
+    for g0 in range(0, ngrid, blksize):
+        g1 = min(g0 + blksize, ngrid)
+        aoT = pbc_numint.eval_ao_kpts(cell, coords[g0:g1], _KPTS0, deriv=0, opt=opt)[0].T
+        z = (need @ aoT).reshape(-1, nao, g1 - g0)
+        rho[2 - len(z):, g0:g1] = _dot(aoT, z, axis=1)
+        aoT = z = None
+    if rho_d is not None:
+        rho[0] = rho_d
+    rho[1] *= 2
+    mesh = np.asarray(grids.mesh)
+    order = cp.asarray(idx)
+    rho_g = cp.empty_like(rho)
+    rho_g[:, order] = rho                              # mesh order for the FFT
+    v = gtools.ifft(gtools.get_coulG(cell, mesh=mesh) * gtools.fft(rho_g, mesh), mesh).real
+    return v[:, order]
