@@ -7,6 +7,7 @@ fxc weights, and one potential pass builds the matrix: two passes, two products.
 a ``ket`` (the occupied orbitals of a CPHF iteration) it returns V @ ket directly from
 Z = ao0^T (aow ket) + aow^T (ao0 ket), 2 nk / nao of a nao^2 product.  LDA/GGA, real
 symmetric D (``hermi=1``), FFTDF J; matches ``gen_response`` up to the summation order.
+The reference density, vxc and fxc stay on ``respond.reference_xc``.
 
 A hybrid's exchange -K[D]/2 comes from D over the MOs (``gpu_exchange``), exact on the MO
 span: without a ket from D's eigen-factors on every MO (V P with P the S-projector onto the
@@ -35,6 +36,8 @@ def fused_response(cell, kmf):
     a real symmetric CuPy dm, or that matrix times ``ket`` (nao, nocc), CuPy, ``ket`` the
     occupied columns of ``kmf.mo_coeff``.  ``cross`` (nao, nocc) with a ket states
     dm = cross ket^T + ket cross^T, for the exchange's pairs.
+    ``respond.reference_xc`` is (rho, vxc, fxc) of the reference density on the grid,
+    as ``cache_xc_kernel1`` returns them.
     '''
     ni, grids, xc = kmf._numint, kmf.grids, kmf.xc
     if grids.coords is None:
@@ -45,7 +48,8 @@ def fused_response(cell, kmf):
     mesh = np.asarray(cell.mesh)
     ngrid = int(np.prod(mesh))
     weight = cell.vol / ngrid
-    fxc = ni.cache_xc_kernel1(cell, grids, xc, kmf.make_rdm1(), 0, _KPTS0, is_rhf=True)[2]
+    rho0, vxc, fxc = ni.cache_xc_kernel1(cell, grids, xc, kmf.make_rdm1(), 0, _KPTS0,
+                                         is_rhf=True)
     order = cp.asarray(grids.argsort(tile=8))              # block_loop(sort_grids=True)
     coulG = gtools.get_coulG(cell, mesh=mesh)
 
@@ -110,4 +114,7 @@ def fused_response(cell, kmf):
             Z -= .5 * exchange(dm, ket, cross)
         return Z
 
+    # the reference density, vxc and fxc, in block_loop(sort_grids=True) order, for the
+    # gradient's XC and J derivative pass on the same grid (xc_deriv_gpu.xc_deriv_contracted)
+    respond.reference_xc = (rho0, vxc, fxc)
     return respond

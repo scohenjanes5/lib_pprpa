@@ -12,15 +12,14 @@ The trace only needs the density on the mesh,
 
 so this module puts the density on the mesh once and turns each atom into a
 reciprocal-space dot product by Parseval's theorem.  The remaining h1 slice
-terms, the AO-centre derivative of the kinetic and local pseudopotential
-integrals, are cheap slices of the derivative integrals of ``get_hcore``.
+terms are the AO-centre derivatives: of the kinetic integrals, a slice of
+``int1e_ipkin``, and of the local potential, traced against the density in the
+same AO pass (one density x AO product per grid block, no (3, nao, nao) matrix).
 
 The local pseudopotential terms come from gpu4pyscf's reciprocal-space kernels
 (``multigrid.eval_vpplocG`` and ``multigrid_v3._pploc_derivatives``), which never form
 ``(natm, ngrids)`` arrays; for all-electron cells the nuclear Coulomb sum is blocked
-over plane waves instead.  The total local potential feeds the AO-centre terms, so
-the derivative integrals are built here rather than by
-``gpu4pyscf.pbc.grad.krhf.get_hcore``.
+over plane waves instead.
 
 Gamma point only.
 """
@@ -48,23 +47,40 @@ def hcore_deriv_contracted(cell, kpts, dm):
     if len(kpts) != 1 or abs(kpts).max() > 0:
         raise NotImplementedError("hcore_deriv_contracted is Gamma-point only")
     natm = cell.natm
+    nao = cell.nao
     mesh = cell.mesh
     ngrids = int(np.prod(mesh))
     dm = cp.asarray(dm)
-    dm_k = dm[None]
 
-    # --- density on the uniform mesh, evaluated once ---------------------
+    # --- total local potential, then on the grid in block_loop(sort_grids=True) order
     ni = pbc_numint.KNumInt()
     grids = UniformGrids(cell)
+    order = cp.asarray(grids.argsort())
+    if cell._pseudo:
+        vG = eval_vpplocG(cell, mesh)
+    else:
+        vG = _nuclear_coulomb(cell, mesh)[1]
+    vlocR = tools.ifft(vG, mesh).real[order]
+
+    # --- one AO pass: the density, and the AO-centre local-potential term without its
+    # (3, nao, nao) matrix: for symmetric dm the two slices of
+    # h1_loc[x, i, j] = sum_g d_x ao_i ao_j vloc trace to 2 sum_{i in A} q[x, i],
+    # q[x, i] = sum_g d_x ao_i (dm ao)_i vloc
     rho = cp.empty(ngrids, dtype=cp.float64)
+    q = cp.zeros((3, nao))
     g0 = g1 = 0
-    for ao_ks, weight, coords in ni.block_loop(cell, grids, 0, kpts, sort_grids=True):
+    for ao_ks, weight, coords in ni.block_loop(cell, grids, 1, kpts, sort_grids=True):
+        aoT = ao_ks[0].transpose(0, 2, 1)             # (4, nao, blk), contiguous
         g0, g1 = g1, g1 + len(weight)
-        rho[g0:g1] = ni.eval_rho(cell, ao_ks, dm_k, xctype='LDA', hermi=1).real
+        z = dm @ aoT[0]
+        contract('ig,ig->g', aoT[0], z, out=rho[g0:g1])
+        z *= vlocR[g0:g1]
+        contract('xig,ig->xi', aoT[1:], z, beta=1, out=q)
+        aoT = z = None
     assert g1 == ngrids
     # block_loop(sort_grids=True) delivered points in argsort order; undo it
     rho_unsorted = cp.empty_like(rho)
-    rho_unsorted[cp.asarray(grids.argsort())] = rho
+    rho_unsorted[order] = rho
     rho_G = tools.fft(rho_unsorted, mesh)            # unnormalised, as numpy
 
     # --- per-atom reciprocal-space dot: sum_g vloc_R rho = (1/N) Re sum_G vloc_g^* rho_G
@@ -75,20 +91,12 @@ def hcore_deriv_contracted(cell, kpts, dm):
         # is the total local potential of get_hcore.
         Gv_bases = _get_Gv_bases(mesh, cell.reciprocal_vectors())
         de = _pploc_derivatives(cell, rho_G * (cell.vol / ngrids), Gv_bases)[0]
-        vG = eval_vpplocG(cell, mesh)
     else:
-        de, vG = _nuclear_coulomb(cell, mesh, rho_G)
+        de = _nuclear_coulomb(cell, mesh, rho_G)[0]
 
     # --- AO-centre (h1 slice) terms ---------------------------------------
-    # (nk, 3, nao, nao) derivative integrals, as gpu4pyscf.pbc.grad.krhf.get_hcore
+    # kinetic derivative integrals (nk, 3, nao, nao), as gpu4pyscf.pbc.grad.krhf.get_hcore
     h1 = int1e.int1e_ipkin(cell, kpts)
-    vlocR = tools.ifft(vG, mesh).real[grids.argsort()]
-    g0 = g1 = 0
-    for ao_ks, weight, coords in ni.block_loop(cell, grids, 1, kpts, sort_grids=True):
-        ao_ks = ao_ks.transpose(0, 1, 3, 2)           # (nk, comp, nao, blk)
-        g0, g1 = g1, g1 + len(weight)
-        aow = ao_ks[:, 0] * vlocR[g0:g1]
-        contract('kxig,kjg->kxij', ao_ks[:, 1:].conj(), aow, beta=1, out=h1)
     aoslices = cell.aoslice_by_atom()
     for ia in range(natm):
         p0, p1 = aoslices[ia, 2:]
@@ -96,12 +104,14 @@ def hcore_deriv_contracted(cell, kpts, dm):
         de[ia] -= cp.einsum('xij,ji->x', h1[0, :, p0:p1, :], dm[:, p0:p1]).real
         # hcore[:,:,:,p0:p1] -= h1[:,:,p0:p1].T.conj() -> -sum_{j in A} conj(h1[x,j,i]) dm[j,i]
         de[ia] -= cp.einsum('xji,ji->x', h1[0, :, p0:p1, :].conj(), dm[p0:p1, :]).real
+        de[ia] -= 2 * q[:, p0:p1].sum(axis=1)
     return cp.asnumpy(de)
 
 
-def _nuclear_coulomb(cell, mesh, rho_G):
+def _nuclear_coulomb(cell, mesh, rho_G=None):
     '''All-electron analogue of the local-pseudopotential terms: the per-atom gradient
-    (natm, 3) and the total nuclear potential -sum_a Z_a SI_a coulG in G space.
+    (natm, 3) against ``rho_G`` (None without it) and the total nuclear potential
+    -sum_a Z_a SI_a coulG in G space.
 
     Blocked over plane waves: the unblocked form holds several (natm, nG) complex arrays at
     once.  Blocking changes no arithmetic and no reduction order per element.
@@ -125,7 +135,8 @@ def _nuclear_coulomb(cell, mesh, rho_G):
         SI_b = cp.exp(-1j * (atom_coords @ Gv_b.T))   # (natm, blk)
         coef_b = 1j * Z[:, None] * SI_b * coulG[g0:g1]
         # vloc_g[A,x,G] = Gv[G,x] * coef[A,G]
-        de += cp.einsum('gx,ag->ax', Gv_b, (coef_b.conj() * rho_G[g0:g1])).real
+        if rho_G is not None:
+            de += cp.einsum('gx,ag->ax', Gv_b, (coef_b.conj() * rho_G[g0:g1])).real
         vG[g0:g1] = 1j * coef_b.sum(axis=0)            # -sum_a Z SI coulG
         SI_b = coef_b = None
-    return de / ngrids, vG
+    return (de / ngrids if rho_G is not None else None), vG

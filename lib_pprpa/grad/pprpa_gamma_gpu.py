@@ -11,12 +11,12 @@ Term -> gpu4pyscf primitive map (D=KS ref dm, P=relaxed corr dm, T=D+P,
 W=energy-weighted dm, X=pp-RPA 2-RDM amplitude density):
   hcore   : hcore_contracted.hcore_deriv_contracted(T)  (density on the mesh once)
   ovlp    : krhf_g.contract_h1e_dm(s1, W)            (note +=, W carries -dme0)
-  J ref   : polarization Q(T)-Q(P) via jk_energy_per_atom(j=1,sr=lr=0), FFTDF
+  J ref   : Q(T)-Q(P): KS in the XC pass (v_H on the same mesh), RHF jk_energy_per_atom
   hyb K   : Q(T)-Q(P) = -1/2 [F_b(D, T) + F_b(P, D)], gpu_exchange.reference_exchange_force with
             the hybrid's hyb SR + alpha LR kernel, FFT    (hybrids)
   pairing : gpu_pairing_force.pairing_k_force_lowrank(C, M) for X = C M C^T, FFT
-  Vxc     : 2*einsum(v1ao[1:,atom], T) from grad_utils_gpu_pbc._contract_xc_kernel
-  fxc     : 1*einsum(f1vo[1:,atom], D)  (same routine; factor 1 = CPU's 0.5*..*2)
+  Vxc     : Vxc'[D] traced with 2T, xc_deriv_gpu.xc_deriv_contracted (no skeletons)
+  fxc     : fxc'[P] traced with D, same pass (the response's cached vxc and fxc)
   PP nl   : pp.vppnl_nuc_grad(T)
 
 Key conventions / gpu4pyscf quirks (see also grad_utils_gpu_pbc):
@@ -46,7 +46,6 @@ from scipy.linalg import block_diag
 from lib_pprpa.grad.pprpa import make_rdm1_relaxed_warm
 from lib_pprpa.grad import pprpa_gamma as _cpu
 from lib_pprpa.grad.grad_utils import get_xy_full
-from lib_pprpa.grad.grad_utils_gpu_pbc import _contract_xc_kernel as _cxk_gpu
 from lib_pprpa.gpu_coulomb import ao_project, exchange_coulG
 from lib_pprpa.gpu_emulation import emulation_available, fp64_emulation
 from lib_pprpa.gpu_exchange import reference_exchange_force
@@ -54,6 +53,7 @@ from lib_pprpa.gpu_mem import pooled
 from lib_pprpa.gpu_pairing_force import pair_potential_lowrank, pairing_k_force_lowrank
 from lib_pprpa.gpu_response import fused_response
 from lib_pprpa.grad.hcore_contracted import hcore_deriv_contracted
+from lib_pprpa.grad.xc_deriv_gpu import xc_deriv_contracted
 
 
 def _fused_applies(kmf):
@@ -75,7 +75,9 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     factors of D, and with ``ket`` only V @ ket, the columns the CPHF iterations
     use); everything else (MGGA, GDF, RSJK, other integrators) runs gpu4pyscf's
     ``KRKS.gen_response``.  Both cache the XC kernel once.  ``vresp(dm, ket=None)``:
-    NumPy in -> NumPy out, CuPy in -> CuPy out.  With
+    NumPy in -> NumPy out, CuPy in -> CuPy out.  ``vresp.reference_xc`` is the fused
+    response's (rho, vxc, fxc) of the reference density (``xc_deriv_contracted``), else
+    None.  With
     ``emulate`` the response runs under cuBLAS's ``performant`` fp64 emulation where the
     device gains from it (``gpu_emulation``).
     """
@@ -122,7 +124,9 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     strategy = 'performant' if emulate and emulation_available('performant') else None
     if _fused_applies(kmf):
         respond = fused_response(cell, kmf)
+        reference_xc = respond.reference_xc
     else:
+        reference_xc = None
         native_vresp = kmf.gen_response(singlet=None, hermi=1)
 
         def respond(dmg, ket=None, cross=None):
@@ -146,6 +150,7 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     vresp.accepts_device_arrays = True
     vresp.accepts_ket = True
     vresp.accepts_cross = True
+    vresp.reference_xc = reference_xc
     return vresp
 
 
@@ -193,6 +198,8 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     de_pairing = pairing_k_force_lowrank(cell, cell.mesh, orbp, Mp, W=Wp)
     Wp = None
     P_mo, W_mo = make_rdm1_relaxed_warm(pprpa_grad, mf, xy, mult, vresp=vresp, pair_k=pair_k)
+    xc_kernel = vresp.reference_xc if is_ks else None
+    vresp = None
     W = mo @ W_mo @ mo.T \
         - kg_cpu.make_rdm1e(kmf_cpu.mo_energy, kmf_cpu.mo_coeff, kmf_cpu.mo_occ)[0]
     P = mo @ P_mo @ mo.T
@@ -219,7 +226,6 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
         omega, alpha, hyb = 0.0, 1.0, 1.0
 
     Dg, Pg, Tg, Wg = (cp.asarray(a) for a in (D, P, T, W))
-    aoslices = cell.aoslice_by_atom()
     natm = cell.natm
     de = cp.zeros((natm, 3))
 
@@ -227,11 +233,13 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     # goes on the mesh once instead of one (3, nao, nao) derivative per atom
     de += cp.asarray(hcore_deriv_contracted(cell, kpts, T))
 
-    # J reference via the polarization identity Q(D+P)-Q(P), batched (FFTDF).
-    eJ = krhf_g.jk_energy_per_atom(
-        kmf, cp.stack([Tg, Pg])[:, None], kpts, j_factor=1.0,
-        sr_factor=0.0, lr_factor=0.0, omega=0.0, exxdiv=None)
-    de += cp.asarray(eJ[0] - eJ[1])
+    if not is_ks:
+        # J reference via the polarization identity Q(D+P)-Q(P), batched (FFTDF); KS takes it
+        # in the XC pass below
+        eJ = krhf_g.jk_energy_per_atom(
+            kmf, cp.stack([Tg, Pg])[:, None], kpts, j_factor=1.0,
+            sr_factor=0.0, lr_factor=0.0, omega=0.0, exxdiv=None)
+        de += cp.asarray(eJ[0] - eJ[1])
 
     if abs(hyb) > 1e-12 or abs(alpha) > 1e-12:
         # hybrid reference exchange via the same polarization identity, on the SCF's mesh
@@ -240,13 +248,10 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
 
     de += cp.asarray(de_pairing)
 
-    # Vxc skeleton (contract with T) + fxc.P skeleton (contract with D)
+    # Vxc + v_H of D traced with 2T, fxc[P] + v_H[P] traced with D, on the response's kernel
     if is_ks:
-        f1vo, v1ao = _cxk_gpu(kmf, mf.xc, Pg, dm0=Dg, with_vxc=True)
-        for ia in range(natm):
-            p0, p1 = aoslices[ia, 2:]
-            de[ia] += cp.einsum('xij,ij->x', v1ao[1:, p0:p1], Tg[p0:p1]).real * 2
-            de[ia] += cp.einsum('xij,ij->x', f1vo[1:, p0:p1], Dg[p0:p1]).real
+        de += xc_deriv_contracted(kmf, Dg, Pg, xc_kernel=xc_kernel, coulomb=True)
+    xc_kernel = None
 
     de = de.get()
 
