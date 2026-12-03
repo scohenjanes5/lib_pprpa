@@ -10,7 +10,8 @@ vectors, and the metric is applied last.  Real orbitals, 3D cells, Gamma point o
 
 When a gpu4pyscf GDF object already holds that cderi (the GPU SCF built it),
 :func:`cderi_active_factors` transforms it instead of evaluating the integrals again, and
-:func:`cderi_pair_factors` builds the pair operator's packed factors from it on the device.
+:func:`cderi_pair_factors` builds the pair operator's packed factors from it on the device and
+:func:`cderi_pair_exchange` the exchange of a low-rank pair density times its orbitals.
 :func:`build_tiered_gdf` builds that cderi with its rows split between device memory, mapped
 host memory and a scratch file (:class:`TieredCderi`), for cells whose cderi does not fit the
 host; its builder is adapted from gpu4pyscf's ``rsdf_builder.compressed_cderi_j_only`` (commit
@@ -38,8 +39,8 @@ from gpu4pyscf.pbc.df.rsdf_builder import (_guess_omega, _precontract_j2c_aux_co
 from lib_pprpa.gpu_mem import empty_pinned, free_bytes, pack_offset, plan_budget
 from lib_pprpa.pprpa_eri_gpu import gdf_pair_factors
 
-__all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_pair_factors',
-           'gdf_active_factors', 'cderi_fit']
+__all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_pair_exchange',
+           'cderi_pair_factors', 'gdf_active_factors', 'cderi_fit']
 
 # cudaMemcpyDefault: the direction follows from the (unified) addresses
 _MEMCPY_DEFAULT = 4
@@ -233,6 +234,39 @@ def cderi_pair_factors(gpu_df, mo_act, nocc, max_memory=None, verbose=None):
         part = None
     log.timer('GDF pair factors from cderi', *t0)
     return F
+
+
+def cderi_pair_exchange(gpu_df, orbp, M, max_memory=None, verbose=None):
+    '''K[D] orbp for the pair density D = orbp M orbp^T of rank <= n, with ``orbp`` (nao, n) and
+    any ``M`` (n, n), from the cderi of a built gpu4pyscf Gamma-point GDF object: its ``get_jk``
+    exchange K[D] = sum_P L_P D L_P (exxdiv=None, any hermi) times orbp, with no (nao, nao) K.
+
+    One pass over the cderi rows: per function A_P = L_P orbp (nao, n), B_P = orbp^T A_P and
+    K[D] orbp = sum_P A_P (M B_P).
+
+    Kwargs:
+        max_memory : device bytes the blocks may fill (default: the free device memory).
+    Returns:
+        A CuPy array (nao, n).
+    '''
+    log = logger.new_logger(gpu_df.cell, verbose)
+    t0 = log.init_timer()
+    nao = gpu_df.cell.nao
+    C = cp.asarray(orbp, dtype=np.float64)
+    M = cp.asarray(M, dtype=np.float64)
+    n = C.shape[1]
+    if C.shape != (nao, n) or M.shape != (n, n):
+        raise ValueError(f'orbp ({nao}, n) and M (n, n), got {C.shape} and {M.shape}')
+    out = cp.zeros((nao, n))
+    # per function besides its cderi row and slab: A_P, A_P M B_P, B_P and M B_P
+    for p0, p1, blk in _cderi_blocks(gpu_df, 8 * (2 * nao * n + 2 * n * n), max_memory,
+                                     'GDF pair exchange from cderi', log):
+        nb = p1 - p0
+        A = (blk.reshape(nb * nao, nao) @ C).reshape(nb, nao, n)
+        out += cp.matmul(A, cp.matmul(M, cp.matmul(C.T, A))).sum(axis=0)
+        A = None
+    log.timer('GDF pair exchange from cderi', *t0)
+    return out
 
 
 

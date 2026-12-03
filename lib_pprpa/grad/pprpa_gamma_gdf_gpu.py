@@ -20,6 +20,7 @@ import copy
 
 import cupy as cp
 import numpy as np
+from scipy.linalg import block_diag
 
 from lib_pprpa.grad import pprpa_gamma as _cpu
 from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
@@ -28,7 +29,7 @@ from lib_pprpa.grad.grad_utils_gpu_pbc import relaxed_xc_gradient as _xcg_gpu
 from lib_pprpa.grad.hcore_contracted import hcore_deriv_contracted
 from lib_pprpa.grad.pprpa import make_rdm1_relaxed_warm
 from lib_pprpa.grad.pprpa_gamma_gpu import make_gpu_vresp
-from lib_pprpa.gpu_gdf import TieredCderi
+from lib_pprpa.gpu_gdf import TieredCderi, cderi_pair_exchange
 from lib_pprpa.gpu_mem import pooled
 from lib_pprpa.pprpa_util import start_clock, stop_clock
 from lib_pprpa.pbc_gdf import validate_gdf_context, validate_gdf_mf
@@ -211,19 +212,19 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     kg_cpu = kmf_cpu.nuc_grad_method()
     vresp = make_gpu_vresp(cell, mf, gpu_mf=gpu_mf) if is_ks else None
 
-    # Contract the active pair density X + Y directly with the same GPU GDF
-    # factors.  Reconstructing a full periodic Lpq tensor here would scale as
-    # naux*nao**2 even when the Davidson problem uses a compact active space.
-    def pair_get_k(dms, hermi):
-        _, vk = gpu_mf.with_df.get_jk(
-            cp.asarray(dms), hermi=hermi, with_j=False, with_k=True,
-            exxdiv=None)
-        return cp.asnumpy(vk)
+    # The exchange K[X + Y] @ orbp of the active pair density X + Y = orbp M orbp^T, M =
+    # diag(y, x), from one pass over the GPU GDF cderi with L_P orbp: no nao^2 K.
+    occ_y, vir_x = get_xy_full(
+        xy, pprpa.oo_dim, mult, nocc=nocc, nvir=nvir)
+    orbp = mo[:, nfo:nfo + nocc + nvir]
+    start_clock('Calculate pair exchange')
+    pair_k = cderi_pair_exchange(gpu_mf.with_df, orbp, block_diag(occ_y, vir_x)).get()
+    stop_clock('Calculate pair exchange')
 
     p_mo, w_mo = make_rdm1_relaxed_warm(pprpa_grad, mf, xy, mult, vresp=vresp,
-                                        pair_get_k=pair_get_k)
-    # the response and the pair exchange no longer read the cderi
-    vresp = pair_get_k = None
+                                        pair_k=pair_k)
+    # the response no longer reads the cderi
+    vresp = pair_k = None
 
     w = mo @ w_mo @ mo.T - kg_cpu.make_rdm1e(
         kmf_cpu.mo_energy, kmf_cpu.mo_coeff, kmf_cpu.mo_occ)[0]
@@ -232,8 +233,6 @@ def grad_elec(pprpa_grad, xy, mult, atmlst=None):
     d = kmf_cpu.make_rdm1()[0]
     total = d + p
 
-    occ_y, vir_x = get_xy_full(
-        xy, pprpa.oo_dim, mult, nocc=nocc, nvir=nvir)
     cocc = mo[:, nfo:nfo + nocc]
     cvir = mo[:, nfo + nocc:nfo + nocc + nvir]
     pair = cvir @ vir_x @ cvir.T + cocc @ occ_y @ cocc.T

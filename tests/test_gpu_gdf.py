@@ -208,6 +208,33 @@ def test_cderi_pair_factors_layout(diamond, tmp_path):
         np.testing.assert_allclose(F[key].get(), ref[key].get(), rtol=0.0, atol=1e-14)
 
 
+@pytest.mark.parametrize("sym", ["singlet", "triplet", "general"])
+def test_cderi_pair_exchange_matches_get_jk(diamond, tmp_path, sym):
+    import cupy as cp
+    from lib_pprpa.gpu_gdf import cderi_pair_exchange
+
+    stock, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    orbp = diamond.mo_coeff[:, 4:26]
+    n = orbp.shape[1]
+    M = np.random.default_rng(11).standard_normal((n, n))
+    if sym == "singlet":
+        M = M + M.T
+    elif sym == "triplet":
+        M = M - M.T
+    # gpu4pyscf's K of the symmetric (hermi=1) and antisymmetric (hermi=2) parts
+    ref = 0.0
+    for part, hermi in (((M + M.T) / 2, 1), ((M - M.T) / 2, 2)):
+        if np.abs(part).max() > 0:
+            dm = cp.asarray(orbp @ part @ orbp.T)
+            ref = ref + stock.get_jk(dm, hermi=hermi, with_j=False, exxdiv=None)[1].get()
+    ref = ref @ orbp
+    tol = 1e-10 * np.abs(ref).max()
+    # 200 kB: blocks of a few functions across the device/host/file tiers
+    for df, max_memory in ((stock, None), (twin, None), (twin, 200_000)):
+        got = cderi_pair_exchange(df, orbp, M, max_memory=max_memory).get()
+        np.testing.assert_allclose(got, ref, rtol=0.0, atol=tol)
+
+
 def test_operator_from_cderi_factors_roots(diamond, tmp_path):
     from lib_pprpa.gpu_gdf import cderi_active_factors, cderi_pair_factors
     from lib_pprpa.pprpa_davidson import ppRPA_Davidson
