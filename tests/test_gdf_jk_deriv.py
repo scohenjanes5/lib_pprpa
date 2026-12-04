@@ -107,3 +107,55 @@ def test_fit_from_cderi_matches_integrals(engine, hybrid):
     de, sigma = ejk_derivatives(engine.opt, terms, with_df=engine.gpu_mf.with_df, **kw)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
     np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
+
+
+def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
+    """The SR derivative pass plans its auxiliary batches from the memory free after the
+    cderi fit, when the cderi's device rows are released (NV215 with a 147 GB device tier
+    on a B200): planned while the device was still full, the batch was one function and an
+    auxiliary p shell overflowed its buffer."""
+    import lib_pprpa.grad.gdf_jk_deriv as mod
+    t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
+    terms = [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
+             (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
+    kw = dict(omega=0.0, linear_dep_threshold=engine.linear_dep_threshold,
+              with_df=engine.gpu_mf.with_df)
+    ref, ref_sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
+
+    fitted = []
+    real_free_bytes, real_fit = mod.free_bytes, mod.cderi_fit
+
+    def free_bytes():
+        # a device full until the fit: room for no cderi row
+        return real_free_bytes() if fitted else 1
+
+    def cderi_fit(*args, **kwargs):
+        out = real_fit(*args, **kwargs)
+        fitted.append(True)
+        return out
+
+    monkeypatch.setattr(mod, 'free_bytes', free_bytes)
+    monkeypatch.setattr(mod, 'cderi_fit', cderi_fit)
+    de, sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
+    np.testing.assert_allclose(de, ref, rtol=0, atol=1e-12 * max(1.0, abs(ref).max()))
+    np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-12 * max(1.0, abs(ref_sigma).max()))
+
+
+@pytest.mark.parametrize("budget_rows", [0, 1, 7, 10**9])
+def test_aux_batch_size_holds_one_shell(engine, budget_rows):
+    """A batch is never below one shell of the highest auxiliary l, nor at or above
+    gpu4pyscf's task pool; within those bounds it is the rows the budget holds."""
+    from gpu4pyscf.df.int3c2e_bdiv import _split_l_ctr_pattern
+    from gpu4pyscf.pbc.df.int3c2e import POOL_SIZE
+    from lib_pprpa.grad.gdf_jk_deriv import _aux_batch_size
+    auxcell = engine.opt.auxcell
+    row = 8 * 1000
+    batch = _aux_batch_size(auxcell, row, budget_rows * row)
+    naux = int(auxcell.ao_loc[-1])
+    assert batch < POOL_SIZE and batch <= naux
+    offsets, _ = _split_l_ctr_pattern(np.append(0, np.cumsum(auxcell.l_ctr_counts)),
+                                      auxcell.uniq_l_ctr, batch)
+    loc = auxcell.ao_loc
+    assert max(loc[offsets[1:]] - loc[offsets[:-1]]) <= batch
+    if budget_rows > 0:
+        assert batch >= min(budget_rows, naux, POOL_SIZE - 1)

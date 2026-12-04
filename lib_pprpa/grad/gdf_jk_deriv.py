@@ -55,9 +55,20 @@ from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.tools.pbc import madelung
 
 from lib_pprpa.gpu_gdf import cderi_fit
-from lib_pprpa.gpu_mem import free_bytes
+from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['ejk_derivatives']
+
+
+def _aux_batch_size(auxcell, row_bytes, budget):
+    '''Auxiliary functions per batch of an int3c2e pass, rows of ``row_bytes`` within
+    ``budget`` bytes: at least the Cartesian functions of one shell of the highest l, the
+    smallest batch ``_split_l_ctr_pattern`` makes (it never splits a shell), and below
+    gpu4pyscf's task pool.'''
+    lmax = int(auxcell.uniq_l_ctr[:, 0].max())
+    nf_max = (lmax + 1) * (lmax + 2) // 2
+    naux = int(auxcell.ao_loc[-1])
+    return max(nf_max, min(naux, POOL_SIZE - 1, int(budget // row_bytes)))
 
 
 def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
@@ -121,14 +132,8 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
     aux_loc = auxcell.ao_loc
     naux = int(aux_loc[-1])
 
-    mem_free = free_bytes()
-    mem_avail = mem_free - naux*nocc2*8 - nao**2*8*(nj+1)
-    batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
-    assert batch_size < POOL_SIZE
-    blksize = max(1, min(naux, int(mem_avail*.4/(nao**2*2*8))//8*8))
-    log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d, '
-               '%d Coulomb and %d exchange terms', mem_free*1e-9, nao_pair, naux,
-               batch_size, blksize, nj, len(kterms))
+    log.debug1('nao_pair=%d naux=%d, %d Coulomb and %d exchange terms',
+               nao_pair, naux, nj, len(kterms))
 
     jdms = cp.stack([dm.ravel() for dm, _ in jterms]) if nj else None
     precision = auxcell.precision * 1e-6
@@ -183,6 +188,12 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
 
     if with_df is None:
         # 0th-order integrals: the SR 3c2e fit, j2c and the LR fit, then the metric
+        mem_free = free_bytes()
+        mem_avail = mem_free - naux*nocc2*8 - nao**2*8*(nj+1)
+        batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
+        blksize = max(1, min(naux, int(mem_avail*.4/(nao**2*2*8))//8*8))
+        log.debug1('%.3f GB free memory: SR 3c2e fit batch_size=%d blksize=%d',
+                   mem_free*1e-9, batch_size, blksize)
         eval_j3c, _, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
             aux_batch_size=batch_size, cart=True)
         # SR 3c2e: (P|dm) of the Coulomb terms and (P|l_i r_j) of the exchange terms
@@ -357,6 +368,22 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
     lmax = cell.uniq_l_ctr[:,0].max()
     laux = auxcell.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
+    workers = gpu_specs['multiProcessorCount']
+    pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
+    head = pool[-1:]
+    task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
+    # planned here, from the memory free now: the cderi's device rows released after the fit
+    # and the LR pass's blocks gone (pooled() caches them until free_bytes releases them).
+    # Per auxiliary function: a row of the compressed weight (the batch), and per block the
+    # weight w, one temporary as large (the contraction into w, w + w^T), the exchange
+    # half-transform and the compressed slice cp.take writes.
+    mem_free = free_bytes()
+    mem_avail = plan_budget(mem_free)
+    batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
+    blksize = max(1, min(naux, int(mem_avail*.4/((2*nao**2 + nao*noccmax + nao_pair)*8))
+                         // 8*8))
+    log.debug1('%.3f GB free memory: SR int3c2e derivative batch_size=%d blksize=%d',
+               mem_free*1e-9, batch_size, blksize)
     l_ctr_aux_offsets = np.append(0, np.cumsum(auxcell.l_ctr_counts))
     l_ctr_aux_offsets, uniq_l_ctr_aux = _split_l_ctr_pattern(
         l_ctr_aux_offsets, auxcell.uniq_l_ctr, batch_size)
@@ -375,10 +402,6 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
     ejk_sr = cp.zeros((cell.natm, 3))
     ejk_aux_sr = cp.zeros((cell.natm, 3))
     sigma_sr = cp.zeros((3, 3))
-    workers = gpu_specs['multiProcessorCount']
-    pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
-    head = pool[-1:]
-    task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))
     for kbatch in range(len(uniq_l_ctr_aux)):
