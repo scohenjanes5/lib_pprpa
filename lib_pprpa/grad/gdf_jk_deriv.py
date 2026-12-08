@@ -54,10 +54,26 @@ from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.tools.pbc import madelung
 
-from lib_pprpa.gpu_gdf import cderi_fit
+from lib_pprpa.gpu_gdf import TieredCderi, cderi_fit
 from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['ejk_derivatives']
+
+
+def _cderi_metric_factor(with_df, auxcell, omega, linear_dep_threshold):
+    '''The metric factor C (naux_cart, naux) of with_df's cderi L = C^T (raw|pq), the one its
+    rows were fitted with: a :class:`TieredCderi` keeps it.  gpu4pyscf's own cderi does not,
+    and C is recomputed as its build computes it, which reproduces that C only when j2c comes
+    out the same to the bit: C holds j2c's eigenvectors, whose signs and rotations within
+    degenerate subspaces follow j2c's roundoff (NV215: forces 10^4 times too large once a
+    different free memory changed gpu4pyscf's Fourier blocks of j2c).'''
+    store = with_df._cderi[0]
+    if isinstance(store, TieredCderi):
+        if store.aux_coeff is None:
+            raise ValueError("with_df's TieredCderi has no metric factor (build_tiered_gdf "
+                             "sets it)")
+        return store.aux_coeff
+    return _precontract_j2c_aux_coeff(auxcell, None, 0, omega, linear_dep_threshold)[0][0]
 
 
 def _aux_batch_size(auxcell, row_bytes, budget):
@@ -84,7 +100,7 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         threshold whose cderi L = C^T (raw|pq) is stored.  The fit of the densities, metric
         applied, is then read from it (C L.dm, C a^T L b, :func:`lib_pprpa.gpu_gdf.cderi_fit`)
         instead of evaluated with the 0th-order integrals; C is the eigendecomposed metric
-        factor gpu4pyscf's cderi carries, the one the metric below is built from.
+        factor the cderi was fitted with (``_cderi_metric_factor``).
     release_cderi : free the device rows of with_df's :class:`lib_pprpa.gpu_gdf.TieredCderi`
         once the fit is read (``release_device``), for the Fourier blocks that follow.
     '''
@@ -248,9 +264,10 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
         auxvec = rho.dot(metric.T)          # fitted Coulomb densities, (nj, naux)
         metric = rho = j3c_oo = None
     else:
-        # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.)
-        aux_coeff = cp.asarray(_precontract_j2c_aux_coeff(
-            auxcell, None, 0, int3c2e_opt.omega, linear_dep_threshold)[0][0])
+        # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.), with
+        # the C the rows were fitted with
+        aux_coeff = _cderi_metric_factor(with_df, auxcell, int3c2e_opt.omega,
+                                         linear_dep_threshold)
         if aux_coeff.shape[0] != naux:
             raise ValueError("with_df's auxiliary basis is not the integrals' one")
         rho_df, blocks = cderi_fit(with_df, jdms_orig, kpairs_orig, verbose=verbose)
@@ -258,6 +275,7 @@ def ejk_derivatives(int3c2e_opt, terms, omega=None, verbose=None,
             with_df._cderi[0].release_device()
         if rho_df.shape[1] != aux_coeff.shape[1]:
             raise ValueError('with_df: its cderi was fitted with another metric truncation')
+        aux_coeff = cp.asarray(aux_coeff)
         auxvec = rho_df.dot(aux_coeff.T)
         rho_df = None
         dm_oo = [_aux_apply(aux_coeff, blk) for blk in blocks]

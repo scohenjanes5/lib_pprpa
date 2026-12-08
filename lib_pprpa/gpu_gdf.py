@@ -318,12 +318,18 @@ class TieredCderi:
     memory pressure, so spare host memory speeds its reads up.  ``store[p0:p1]`` returns those rows as a CuPy array on the current
     device, which is all gpu4pyscf's GDF readers ask of ``with_df._cderi[0]``
     (``loop_gamma_point``, ``loop``, ``get_naoaux``).
+
+    ``aux_coeff`` is the metric factor C (naux_cart, naux) the rows L = C^T (raw|pq) were fitted
+    with, in host memory, which :func:`build_tiered_gdf` sets.  Recomputed, it is a different C:
+    its eigenvectors' signs and their rotations in degenerate subspaces follow the roundoff of
+    j2c, whose Fourier blocks gpu4pyscf sizes from the free device memory.
     '''
 
     def __init__(self, naux, npair, ndev, nhost, scratch_dir=None):
         if ndev + nhost > naux:
             raise ValueError('more device and host rows than auxiliary functions')
         self.shape = (naux, npair)
+        self.aux_coeff = None
         self.dtype = np.dtype(np.float64)
         self.ndim = 2
         self.ndev, self.nhost, self.nfile = ndev, nhost, naux - ndev - nhost
@@ -451,6 +457,7 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
         host_bytes = max(0, (max_memory * (1 - _HOST_RESERVE) - lib.current_memory()[0]) * 1e6)
     nhost = min(naux - ndev, int(host_bytes) // row_bytes)
     store = TieredCderi(naux, npair, ndev, nhost, scratch_dir)
+    store.aux_coeff = aux_coeff.get()
     log.info('GDF cderi naux=%d nao_pairs=%d: %d rows on the device (%.1f GB), %d in host '
              'memory (%.1f GB), %d in a scratch file (%.1f GB)', naux, npair,
              ndev, ndev * row_bytes * 1e-9, nhost, nhost * row_bytes * 1e-9,

@@ -109,6 +109,40 @@ def test_fit_from_cderi_matches_integrals(engine, hybrid):
     np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
 
 
+def test_fit_from_tiered_cderi_keeps_its_metric_factor(engine, monkeypatch):
+    """The fit from a tiered cderi uses the metric factor its rows were fitted with: a
+    recomputed one may hold j2c's eigenvectors with other signs (NV215, where a different free
+    memory changed j2c's roundoff), here half of them flipped."""
+    import copy
+    import lib_pprpa.grad.gdf_jk_deriv as mod
+    from lib_pprpa.gpu_gdf import build_tiered_gdf
+    t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
+    terms = [(t, 1, 1.0, 0.25, None, 1.0), (p, 1, 1.0, 0.25, None, -1.0),
+             (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
+    kw = dict(omega=0.0, linear_dep_threshold=engine.linear_dep_threshold)
+    ref, ref_sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
+
+    stock = engine.gpu_mf.with_df
+    naux, npair = stock._cderi[0].shape
+    twin = copy.copy(stock)
+    twin.reset()
+    build_tiered_gdf(twin, device_bytes=10 * 8 * npair, host_bytes=(naux - 10) * 8 * npair)
+    real = mod._precontract_j2c_aux_coeff
+
+    def flipped(*args, **kwargs):
+        coeff = real(*args, **kwargs)[0][0].copy()
+        coeff[:, ::2] *= -1
+        return [coeff], {}
+
+    monkeypatch.setattr(mod, '_precontract_j2c_aux_coeff', flipped)
+    de, sigma = mod.ejk_derivatives(engine.opt, terms, with_df=twin, **kw)
+    np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
+    np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
+    # gpu4pyscf's own cderi keeps no factor: the recomputed one is all there is
+    de_stock = mod.ejk_derivatives(engine.opt, terms, with_df=stock, **kw)[0]
+    assert abs(de_stock - ref).max() > 1e-6 * max(1.0, abs(ref).max())
+
+
 def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
     """The SR derivative pass plans its auxiliary batches from the memory free after the
     cderi fit, when the cderi's device rows are released (NV215 with a 147 GB device tier
