@@ -291,6 +291,14 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None):
     pairs = [(cp.asarray(a, dtype=np.float64), cp.asarray(b, dtype=np.float64))
              for a, b in pairs]
     rho = cp.zeros((nj, naux))
+    # The fit blocks are allocated before the cderi blocks' plan, after releasing what cupy
+    # caches: inside pooled() blocks this size go to cudaMalloc, which the pool's free blocks
+    # from earlier passes would starve (NV215, 147 GB device tier on a B200).
+    nbytes = 8 * naux * sum(a.shape[1] * b.shape[1] for a, b in pairs)
+    budget = plan_budget(free_bytes())
+    if nbytes > budget:
+        raise MemoryError(f'GDF fit from cderi: {nbytes * 1e-9:.1f} GB of fit blocks, '
+                          f'{budget * 1e-9:.1f} GB free')
     blocks = [cp.empty((naux, a.shape[1], b.shape[1])) for a, b in pairs]
     rb_max = max([b.shape[1] for _, b in pairs], default=0)
     # per function besides its cderi row and slab: the half-transformed slab of one pair

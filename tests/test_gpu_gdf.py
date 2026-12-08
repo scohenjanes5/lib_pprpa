@@ -297,3 +297,51 @@ def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     twin.reset()
     build_tiered_gdf(twin, max_memory=used + 1e6)
     assert (twin._cderi[0].nhost, twin._cderi[0].nfile) == (naux, 0)
+
+
+def _fit_inputs(diamond):
+    nao = diamond.cell.nao
+    rng = np.random.default_rng(3)
+    dm = rng.standard_normal((nao, nao))
+    a, b = rng.standard_normal((nao, 5)), rng.standard_normal((nao, 7))
+    return [dm + dm.T], [(a, b)]
+
+
+def test_cderi_fit_releases_the_pool_first(diamond, tmp_path, monkeypatch):
+    """The fit blocks are allocated after cupy's cached blocks are released: inside pooled()
+    large blocks go to cudaMalloc, which the pool's free blocks of earlier passes starved
+    (NV215, 147 GB device tier on a B200, out of memory in cderi_fit)."""
+    import cupy as cp
+    import lib_pprpa.gpu_gdf as mod
+    from lib_pprpa.gpu_mem import pooled
+
+    _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    dms, pairs = _fit_inputs(diamond)
+    ref_rho, ref_blocks = mod.cderi_fit(twin, dms, pairs)
+    pool = cp.get_default_memory_pool()
+    cached = []
+    real_free_bytes = mod.free_bytes
+
+    def free_bytes():
+        cached.append(pool.free_bytes())
+        return real_free_bytes()
+
+    monkeypatch.setattr(mod, 'free_bytes', free_bytes)
+    with pooled():
+        cp.empty(64 * 1024**2 // 8)     # back to the pool when dropped
+        assert pool.free_bytes() >= 64 * 1024**2
+        # max_memory given: the cderi blocks' plan does not release the pool
+        rho, blocks = mod.cderi_fit(twin, dms, pairs, max_memory=2 * 1024**3)
+    assert cached and cached[0] >= 64 * 1024**2
+    np.testing.assert_allclose(rho.get(), ref_rho.get(), rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(blocks[0].get(), ref_blocks[0].get(), rtol=0.0, atol=1e-13)
+
+
+def test_cderi_fit_without_room_raises(diamond, tmp_path, monkeypatch):
+    import lib_pprpa.gpu_gdf as mod
+
+    _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    dms, pairs = _fit_inputs(diamond)
+    monkeypatch.setattr(mod, 'free_bytes', lambda: 1)
+    with pytest.raises(MemoryError, match='fit blocks'):
+        mod.cderi_fit(twin, dms, pairs)
