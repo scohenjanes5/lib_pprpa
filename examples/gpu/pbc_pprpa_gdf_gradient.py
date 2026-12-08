@@ -38,6 +38,7 @@ from pyscf.pbc import df, dft, gto
 from gpu4pyscf.pbc import dft as gdft
 from gpu4pyscf.pbc.df.df import GDF as GPU_GDF
 
+from lib_pprpa.gpu_gdf import build_tiered_gdf
 from lib_pprpa.grad.pprpa_gamma_gdf_gpu import Gradients
 from lib_pprpa.pbc_gdf import make_pprpa_gdf
 
@@ -75,7 +76,11 @@ gpu_df.exp_to_discard = None
 gpu_df.linear_dep_threshold = cpu_df.linear_dep_threshold
 gpu_df.mesh = np.asarray(cpu_df.mesh if cpu_df.mesh is not None else cell.mesh)
 gpu_df.is_gamma_point = True
-gpu_df.build(j_only=False)
+# gpu4pyscf's build of the cderi, kept in host memory as gpu4pyscf keeps it, into a store that
+# also keeps the metric factor the gradient's density fit needs (gpu_df.build() keeps none, and
+# Gradients refuses its cderi).  device_bytes puts the first rows on the GPU instead.
+gpu_df._j_only = False
+build_tiered_gdf(gpu_df, host_bytes=np.inf)
 
 gpu_mf = gdft.KRKS(cell, kpts=kpts, xc=xc)
 gpu_mf.with_df = gpu_df

@@ -23,13 +23,13 @@ import numpy as np
 from scipy.linalg import block_diag
 
 from lib_pprpa.grad import pprpa_gamma as _cpu
-from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
+from lib_pprpa.grad.gdf_jk_deriv import _cderi_metric_factor, ejk_derivatives
 from lib_pprpa.grad.grad_utils import get_xy_full
 from lib_pprpa.grad.grad_utils_gpu_pbc import relaxed_xc_gradient as _xcg_gpu
 from lib_pprpa.grad.hcore_contracted import hcore_deriv_contracted
 from lib_pprpa.grad.pprpa import make_rdm1_relaxed_warm
 from lib_pprpa.grad.pprpa_gamma_gpu import make_gpu_vresp
-from lib_pprpa.gpu_gdf import TieredCderi, cderi_pair_exchange
+from lib_pprpa.gpu_gdf import TieredCderi, build_tiered_gdf, cderi_pair_exchange
 from lib_pprpa.gpu_mem import pooled
 from lib_pprpa.pprpa_util import start_clock, stop_clock
 from lib_pprpa.pbc_gdf import validate_gdf_context, validate_gdf_mf
@@ -109,7 +109,10 @@ def make_gpu_gdf_mf(mf, gpu_df=None, gpu_grids=None):
         gpu_df.linear_dep_threshold = cpu_df.linear_dep_threshold
         gpu_df.mesh = np.asarray(mesh, dtype=int)
         gpu_df.is_gamma_point = True
-        gpu_df.build(j_only=False)
+        # gpu4pyscf's build, all rows in host memory as it keeps them, into a store that also
+        # keeps the metric factor the gradient's fit from the cderi needs
+        gpu_df._j_only = False
+        build_tiered_gdf(gpu_df, host_bytes=np.inf)
     else:
         # A caller that already built the identical GPU GDF passes it in;
         # verify it is the same object this function would have built.
@@ -293,7 +296,11 @@ class Gradients(_cpu.Gradients):
         validate_gdf_context(pprpa, mf)
         self.mf = mf
         # Optional pre-built GPU GDF and grids, so a caller driving many
-        # evaluations does not rebuild them every time.
+        # evaluations does not rebuild them every time.  Its cderi feeds the derivative's
+        # fit, which needs the metric factor it was fitted with: checked here, before the
+        # CPHF solve, not when the fit reads it.
+        if gpu_df is not None and gpu_df._cderi is not None:
+            _cderi_metric_factor(gpu_df)
         self.gpu_df = gpu_df
         self.gpu_grids = gpu_grids
         # A tiered gpu_df's device rows go to the GDF derivative pass once its last reader

@@ -63,9 +63,19 @@ def _eri(lpq):
     return np.einsum("Lpq,Lrs->pqrs", lpq, lpq)
 
 
+def _stock_gdf(diamond):
+    """The GPU GDF of ``diamond`` from gpu4pyscf's own build (make_gpu_gdf_mf builds through
+    build_tiered_gdf)."""
+    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+
+    stock = copy.copy(make_gpu_gdf_mf(diamond).with_df)
+    stock.reset()
+    stock.build(j_only=False)
+    return stock
+
+
 def test_gpu_factors_reproduce_gdf_integrals(diamond):
     import cupy as cp
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.pbc_gdf import get_pyscf_input_sc_gdf
 
     nocc, moe, lpq_cpu = get_pyscf_input_sc_gdf(diamond, nocc_act=12, nvir_act=10)
@@ -78,7 +88,7 @@ def test_gpu_factors_reproduce_gdf_integrals(diamond):
     C = cp.asarray(diamond.mo_coeff[:, 4:26])
     lpq_stock = cp.concatenate([
         cp.matmul(C.T, cp.matmul(L, C)) for L, _, _ in
-        make_gpu_gdf_mf(diamond).with_df.loop_gamma_point(64)]).get()
+        _stock_gdf(diamond).loop_gamma_point(64)]).get()
     np.testing.assert_allclose(_eri(lpq_gpu), _eri(lpq_stock), rtol=0.0, atol=1e-12)
     # gpu4pyscf's and PySCF's GDF builders differ at ~1e-7 here (screening at precision 1e-8)
     np.testing.assert_allclose(_eri(lpq_gpu), _eri(lpq_cpu), rtol=0.0, atol=2e-7)
@@ -134,10 +144,9 @@ def test_make_pprpa_gdf_reads_gpu_df(diamond):
 def _tiered_twin(diamond, tmp_path, ndev, nhost):
     """The stock GPU GDF of ``diamond`` and a tiered twin with ndev device rows, nhost host rows
     and the rest in a scratch file under tmp_path."""
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.gpu_gdf import build_tiered_gdf
 
-    stock = make_gpu_gdf_mf(diamond).with_df
+    stock = _stock_gdf(diamond)
     npair = stock._cderi[0].shape[1]
     twin = copy.copy(stock)
     twin.reset()
@@ -280,10 +289,9 @@ def test_make_pprpa_gdf_operator_route(diamond, tmp_path):
 
 def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     from pyscf import lib
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.gpu_gdf import build_tiered_gdf
 
-    stock = make_gpu_gdf_mf(diamond).with_df
+    stock = _stock_gdf(diamond)
     naux = stock._cderi[0].shape[0]
     twin = copy.copy(stock)
     used = lib.current_memory()[0]
@@ -297,6 +305,24 @@ def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     twin.reset()
     build_tiered_gdf(twin, max_memory=used + 1e6)
     assert (twin._cderi[0].nhost, twin._cderi[0].nfile) == (naux, 0)
+
+
+def test_make_gpu_gdf_mf_keeps_the_metric_factor(diamond):
+    """The gradient's GPU GDF holds gpu4pyscf's cderi, all of it in host memory as gpu4pyscf
+    keeps it, and the metric factor (naux_cart, naux) it was fitted with, in host memory (the
+    derivative tests check the fit with it)."""
+    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+    from lib_pprpa.gpu_gdf import TieredCderi
+
+    gpu_df = make_gpu_gdf_mf(diamond).with_df
+    store = gpu_df._cderi[0]
+    stock = _stock_gdf(diamond)
+    naux = stock._cderi[0].shape[0]
+    assert isinstance(store, TieredCderi)
+    assert (store.ndev, store.nhost, store.nfile) == (0, naux, 0)
+    np.testing.assert_allclose(store[0:naux].get(), stock._cderi[0], rtol=0.0, atol=1e-12)
+    assert type(store.aux_coeff) is np.ndarray
+    assert store.aux_coeff.shape[1] == naux and store.aux_coeff.shape[0] >= naux
 
 
 def _fit_inputs(diamond):

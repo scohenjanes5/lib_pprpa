@@ -320,9 +320,10 @@ class TieredCderi:
     (``loop_gamma_point``, ``loop``, ``get_naoaux``).
 
     ``aux_coeff`` is the metric factor C (naux_cart, naux) the rows L = C^T (raw|pq) were fitted
-    with, in host memory, which :func:`build_tiered_gdf` sets.  Recomputed, it is a different C:
-    its eigenvectors' signs and their rotations in degenerate subspaces follow the roundoff of
-    j2c, whose Fourier blocks gpu4pyscf sizes from the free device memory.
+    with, in host memory, which :func:`build_tiered_gdf` sets.  gpu4pyscf's own build keeps no
+    C, and a recomputed one differs: its eigenvectors' signs and their rotations in degenerate
+    subspaces follow the roundoff of j2c, whose Fourier blocks gpu4pyscf sizes from the free
+    device memory.
     '''
 
     def __init__(self, naux, npair, ndev, nhost, scratch_dir=None):
@@ -427,9 +428,12 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
     current device, the next rows in mapped host memory as far as ``max_memory`` (MB, default
     ``gpu_df.max_memory``) allows beside what the process already holds and a reserve
     (``_HOST_RESERVE``) for the rest of the run, the remaining rows in a file under ``scratch_dir``
-    (default ``lib.param.TMPDIR``).  ``host_bytes`` sets the host share directly instead.  The
-    integrals, their order and the attributes set on ``gpu_df`` are those of gpu4pyscf's build.
-    3D cells, Gamma point, no range separation.
+    (default ``lib.param.TMPDIR``).  ``host_bytes`` sets the host share directly instead
+    (``np.inf``: every row past the device in host memory, as gpu4pyscf's build keeps them).  The
+    integrals, their order and the attributes set on ``gpu_df`` are those of gpu4pyscf's build;
+    the store also keeps the metric factor the rows were fitted with, which the GDF gradient's
+    fit from the cderi needs (``TieredCderi.aux_coeff``).  3D cells, Gamma point, no range
+    separation.
     '''
     cell = gpu_df.cell
     log = logger.new_logger(cell, verbose)
@@ -455,7 +459,7 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
     if host_bytes is None:
         max_memory = gpu_df.max_memory if max_memory is None else max_memory
         host_bytes = max(0, (max_memory * (1 - _HOST_RESERVE) - lib.current_memory()[0]) * 1e6)
-    nhost = min(naux - ndev, int(host_bytes) // row_bytes)
+    nhost = naux - ndev if np.isinf(host_bytes) else min(naux - ndev, int(host_bytes) // row_bytes)
     store = TieredCderi(naux, npair, ndev, nhost, scratch_dir)
     store.aux_coeff = aux_coeff.get()
     log.info('GDF cderi naux=%d nao_pairs=%d: %d rows on the device (%.1f GB), %d in host '
