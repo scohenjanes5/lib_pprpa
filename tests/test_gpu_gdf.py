@@ -63,6 +63,16 @@ def _eri(lpq):
     return np.einsum("Lpq,Lrs->pqrs", lpq, lpq)
 
 
+def _assert_same_fit(rows, ref):
+    """Two cderi of the same GDF fit the same ERIs (L^T L).  The rows themselves are not compared:
+    a tiered build applies the metric factor in other GEMM shapes than gpu4pyscf's, and with this
+    near-singular metric (linear_dep_threshold 1e-10) the summation order moves rows by up to
+    4.1e-12 on an H200 (0 on an RTX 5000 Ada; gpu4pyscf's own build is bitwise reproducible),
+    while the fitted ERIs (max 0.2) agree to 3.7e-15 there."""
+    assert rows.shape == ref.shape
+    np.testing.assert_allclose(rows.T @ rows, ref.T @ ref, rtol=0.0, atol=1e-13)
+
+
 def _stock_gdf(diamond):
     """The GPU GDF of ``diamond`` from gpu4pyscf's own build (make_gpu_gdf_mf builds through
     build_tiered_gdf)."""
@@ -165,7 +175,7 @@ def test_tiered_cderi_matches_stock_build(diamond, tmp_path):
     assert (store.ndev, store.nhost) == (40, 70) and store.nfile == naux - 110
     np.testing.assert_array_equal(twin._cderi_idx[0].get(), stock._cderi_idx[0].get())
     full = store[0:naux].get()
-    np.testing.assert_allclose(full, stock._cderi[0], rtol=0.0, atol=1e-12)
+    _assert_same_fit(full, stock._cderi[0])
     # slices inside one tier and across the device/host and host/file boundaries
     for q0, q1 in ((3, 17), (30, 50), (100, 120), (35, naux - 2), (115, naux)):
         np.testing.assert_array_equal(store[q0:q1].get(), full[q0:q1])
@@ -179,11 +189,11 @@ def test_tiered_cderi_release_device(diamond, tmp_path):
     stock, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
     store = twin._cderi[0]
     naux = store.shape[0]
+    full = store[0:naux].get()
     store.release_device()
     assert store.dev is None
-    # the host and file rows stay readable, the device rows raise
-    np.testing.assert_allclose(store[40:naux].get(), stock._cderi[0][40:naux], rtol=0.0,
-                               atol=1e-12)
+    # the host and file rows stay readable and unchanged, the device rows raise
+    np.testing.assert_array_equal(store[40:naux].get(), full[40:naux])
     for q0, q1 in ((3, 17), (35, 50)):
         with pytest.raises(RuntimeError, match='released'):
             store[q0:q1]
@@ -300,7 +310,7 @@ def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     build_tiered_gdf(twin, device_bytes=0, max_memory=used / 2, scratch_dir=str(tmp_path))
     store = twin._cderi[0]
     assert (store.ndev, store.nhost, store.nfile) == (0, 0, naux)
-    np.testing.assert_allclose(store[0:naux].get(), stock._cderi[0], rtol=0.0, atol=1e-12)
+    _assert_same_fit(store[0:naux].get(), stock._cderi[0])
     # plenty of room: all of it in host memory
     twin.reset()
     build_tiered_gdf(twin, max_memory=used + 1e6)
@@ -320,7 +330,7 @@ def test_make_gpu_gdf_mf_keeps_the_metric_factor(diamond):
     naux = stock._cderi[0].shape[0]
     assert isinstance(store, TieredCderi)
     assert (store.ndev, store.nhost, store.nfile) == (0, naux, 0)
-    np.testing.assert_allclose(store[0:naux].get(), stock._cderi[0], rtol=0.0, atol=1e-12)
+    _assert_same_fit(store[0:naux].get(), stock._cderi[0])
     assert type(store.aux_coeff) is np.ndarray
     assert store.aux_coeff.shape[1] == naux and store.aux_coeff.shape[0] >= naux
 
