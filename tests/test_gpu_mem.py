@@ -1,6 +1,7 @@
 """gpu_mem.pooled: blocks over gpu4pyscf's cudaMalloc threshold come from cupy's pool
-inside the scope (up to _POOL_BLOCK_MAX), free_bytes is capped by the pool's limit there,
-and gpu_multi's device threads inherit the scope."""
+inside the scope (up to _POOL_BLOCK_MAX), a larger block the device has no room for gets the
+pool's free blocks, free_bytes is capped by the pool's limit there, and gpu_multi's device
+threads inherit the scope."""
 
 import pytest
 
@@ -83,3 +84,32 @@ def test_pooled_leaves_blocks_over_the_cap_to_cudamalloc(monkeypatch):
         b = cp.empty(BIG // 4, dtype=cp.uint8)          # under it: from the pool
         assert pool.total_bytes() >= before + BIG // 4
         del a, b
+
+def test_pooled_block_over_the_cap_reclaims_the_pools_free_blocks(monkeypatch):
+    """A block over the cap the device has no room for is served after the pool's free blocks
+    are released: the device is filled up to 3 BIG with held cudaMalloc blocks and the pool's
+    free blocks, then a 4 BIG block (over the cap) is asked for."""
+    import cupy as cp
+    import lib_pprpa.gpu_mem as gm
+    monkeypatch.setattr(gm, "_POOL_BLOCK_MAX", BIG)
+    pool = cp.get_default_memory_pool()
+    pool.free_all_blocks()
+    held = []
+    with gm.pooled():
+        try:
+            # most of the device in held blocks over the cap, outside the pool
+            while cp.cuda.runtime.memGetInfo()[0] > 16 * BIG:
+                held.append(cp.empty(4 * BIG, dtype=cp.uint8))
+            # the rest but 3 BIG in the pool's free blocks
+            cached = []
+            while cp.cuda.runtime.memGetInfo()[0] > 3 * BIG:
+                cached.append(cp.empty(BIG // 2, dtype=cp.uint8))
+            nfree = len(cached)
+            del cached
+            assert pool.total_bytes() - pool.used_bytes() >= nfree * BIG // 2
+            assert cp.cuda.runtime.memGetInfo()[0] < 4 * BIG
+            big = cp.empty(4 * BIG, dtype=cp.uint8)
+            assert pool.total_bytes() == pool.used_bytes()
+            del big
+        finally:
+            del held
