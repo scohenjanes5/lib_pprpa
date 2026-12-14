@@ -106,24 +106,30 @@ def test_gamma_antisymmetric_matches_kpoint_path(engine):
 
 
 @pytest.mark.parametrize("hybrid", [0.0, 0.25])
-def test_fit_from_cderi_matches_integrals(engine, hybrid):
-    """The densities' fit read from the reference GDF's stored cderi (C L.dm, C a^T L b) gives
-    the derivatives of the fit from the 0th-order integrals and the metric."""
+def test_strain_matches_separate_calls(engine, hybrid):
+    """The strain derivative of the one-pass sum, fitted from the stored cderi, against
+    gpu4pyscf's fit from the 0th-order integrals, one call per density."""
+    from gpu4pyscf.pbc.df.grad.rhf import _get_ejk_derivatives
     from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, hybrid, None, 1.0), (p, 1, 1.0, hybrid, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(linear_dep_threshold=engine.linear_dep_threshold)
-    ref, ref_sigma = ejk_derivatives(engine.opt, terms, **kw)
-    de, sigma = ejk_derivatives(engine.opt, terms, with_df=engine.gpu_mf.with_df, **kw)
+    ref, ref_sigma = 0, 0
+    for dm, h, j, k, e, w in terms:
+        de_t, sigma_t = _get_ejk_derivatives(
+            engine.opt, dm, hermi=h, j_factor=j, k_factor=k, exxdiv=e, omega=0.0,
+            linear_dep_threshold=engine.linear_dep_threshold)
+        ref = ref + w * np.asarray(de_t)
+        ref_sigma = ref_sigma + w * np.asarray(sigma_t)
+    de, sigma = ejk_derivatives(engine.opt, engine.gpu_mf.with_df, terms)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
-    np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
+    np.testing.assert_allclose(sigma, ref_sigma, rtol=0,
+                               atol=1e-9 * max(1.0, abs(ref_sigma).max()))
 
 
 @pytest.mark.parametrize("exxdiv", [None, "ewald"])
-@pytest.mark.parametrize("cderi", [False, True])
 @pytest.mark.parametrize("which", ["engine", "engine_d"])
-def test_cross_term_matches_full_rank_difference(request, which, cderi, exxdiv):
+def test_cross_term_matches_full_rank_difference(request, which, exxdiv):
     """The hybrid reference terms J(D+P) - J(P) + K(D+P) - K(P) as J-only terms plus K(D) and
     the D/P cross term, for a low-rank D: same nuclear and strain derivatives."""
     from lib_pprpa.grad.gdf_jk_deriv import ejk_derivatives
@@ -131,21 +137,20 @@ def test_cross_term_matches_full_rank_difference(request, which, cderi, exxdiv):
     t, p = _densities(eng.gpu_mf.cell.nao)[:2]
     d = t - p
     k = 0.25
-    kw = dict(linear_dep_threshold=eng.linear_dep_threshold,
-              with_df=eng.gpu_mf.with_df if cderi else None)
+    with_df = eng.gpu_mf.with_df
     ref, ref_sigma = ejk_derivatives(
-        eng.opt, [(t, 1, 1.0, k, exxdiv, 1.0), (p, 1, 1.0, k, exxdiv, -1.0)], **kw)
+        eng.opt, with_df, [(t, 1, 1.0, k, exxdiv, 1.0), (p, 1, 1.0, k, exxdiv, -1.0)])
     de, sigma = ejk_derivatives(
-        eng.opt, [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
+        eng.opt, with_df, [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
                   (d, 1, 0.0, k, exxdiv, 1.0)],
-        cross_terms=[(d, p, k, exxdiv, 1.0)], **kw)
+        cross_terms=[(d, p, k, exxdiv, 1.0)])
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
     np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-9 * max(1.0, abs(ref_sigma).max()))
     # the exchange part alone, so a K error is not hidden under the larger Coulomb part
     ref_k = ejk_derivatives(
-        eng.opt, [(t, 1, 0.0, k, exxdiv, 1.0), (p, 1, 0.0, k, exxdiv, -1.0)], **kw)[0]
-    de_k = ejk_derivatives(eng.opt, [(d, 1, 0.0, k, exxdiv, 1.0)],
-                           cross_terms=[(d, p, k, exxdiv, 1.0)], **kw)[0]
+        eng.opt, with_df, [(t, 1, 0.0, k, exxdiv, 1.0), (p, 1, 0.0, k, exxdiv, -1.0)])[0]
+    de_k = ejk_derivatives(eng.opt, with_df, [(d, 1, 0.0, k, exxdiv, 1.0)],
+                           cross_terms=[(d, p, k, exxdiv, 1.0)])[0]
     assert abs(ref_k).max() > 1e-6
     np.testing.assert_allclose(de_k, ref_k, rtol=0, atol=1e-9 * max(1.0, abs(ref_k).max()))
 
@@ -163,6 +168,7 @@ def test_aux_apply_in_place_on_leading_rows(monkeypatch):
     out[:5] = cp.asarray(fit)
     # two i per slice
     monkeypatch.setattr(gdf_jk_deriv, "free_bytes", lambda: int(7 * 3 * 8 * 2 / .4) + 1)
+    monkeypatch.setattr(gdf_jk_deriv, "plan_budget", lambda free: free)
     gdf_jk_deriv._aux_apply(cp.asarray(m), out[:5], out=out)
     np.testing.assert_allclose(out.get(), ref, rtol=0, atol=1e-13)
 
@@ -177,16 +183,14 @@ def test_fit_from_cderi_uses_its_stored_metric_factor(engine):
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, 0.25, None, 1.0), (p, 1, 1.0, 0.25, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(linear_dep_threshold=engine.linear_dep_threshold)
-    ref = ejk_derivatives(engine.opt, terms, **kw)[0]
-
     with_df = engine.gpu_mf.with_df
+    ref = ejk_derivatives(engine.opt, with_df, terms)[0]
     store = with_df._cderi[0]
     kept = store.aux_coeff
     try:
         store.aux_coeff = kept.copy()
         store.aux_coeff[:, ::2] *= -1
-        de = ejk_derivatives(engine.opt, terms, with_df=with_df, **kw)[0]
+        de = ejk_derivatives(engine.opt, with_df, terms)[0]
     finally:
         store.aux_coeff = kept
     assert abs(de - ref).max() > 1e-6 * max(1.0, abs(ref).max())
@@ -195,7 +199,7 @@ def test_fit_from_cderi_uses_its_stored_metric_factor(engine):
     stock.reset()
     stock.build(j_only=False)
     with pytest.raises(ValueError, match="metric factor"):
-        ejk_derivatives(engine.opt, terms, with_df=stock, **kw)
+        ejk_derivatives(engine.opt, stock, terms)
 
 
 def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
@@ -207,9 +211,8 @@ def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(linear_dep_threshold=engine.linear_dep_threshold,
-              with_df=engine.gpu_mf.with_df)
-    ref, ref_sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
+    with_df = engine.gpu_mf.with_df
+    ref, ref_sigma = mod.ejk_derivatives(engine.opt, with_df, terms)
 
     fitted = []
     real_free_bytes, real_fit = mod.free_bytes, mod.cderi_fit
@@ -225,7 +228,7 @@ def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
 
     monkeypatch.setattr(mod, 'free_bytes', free_bytes)
     monkeypatch.setattr(mod, 'cderi_fit', cderi_fit)
-    de, sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
+    de, sigma = mod.ejk_derivatives(engine.opt, with_df, terms)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-12 * max(1.0, abs(ref).max()))
     np.testing.assert_allclose(sigma, ref_sigma, rtol=0,
                                atol=1e-12 * max(1.0, abs(ref_sigma).max()))

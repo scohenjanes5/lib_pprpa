@@ -1,4 +1,4 @@
-"""GPU active-space GDF factors (lib_pprpa.gpu_gdf) against the CPU PySCF GDF."""
+"""GPU GDF cderi readers (lib_pprpa.gpu_gdf) against gpu4pyscf's and PySCF's GDF."""
 
 import copy
 
@@ -73,6 +73,13 @@ def _assert_same_fit(rows, ref):
     np.testing.assert_allclose(rows.T @ rows, ref.T @ ref, rtol=0.0, atol=1e-13)
 
 
+def _tiered_gdf(diamond):
+    """The GPU GDF of ``diamond`` as the gradient builds it (build_tiered_gdf)."""
+    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+
+    return make_gpu_gdf_mf(diamond).with_df
+
+
 def _stock_gdf(diamond):
     """The GPU GDF of ``diamond`` from gpu4pyscf's own build (make_gpu_gdf_mf builds through
     build_tiered_gdf)."""
@@ -90,7 +97,7 @@ def test_gpu_factors_reproduce_gdf_integrals(diamond):
 
     nocc, moe, lpq_cpu = get_pyscf_input_sc_gdf(diamond, nocc_act=12, nvir_act=10)
     nocc_g, moe_g, lpq_gpu = get_pyscf_input_sc_gdf(diamond, nocc_act=12, nvir_act=10,
-                                                     gpu=True)
+                                                     gpu_df=_tiered_gdf(diamond))
     assert nocc_g == nocc == 12
     np.testing.assert_array_equal(moe_g, moe)
     assert lpq_gpu.shape == lpq_cpu.shape
@@ -104,50 +111,28 @@ def test_gpu_factors_reproduce_gdf_integrals(diamond):
     np.testing.assert_allclose(_eri(lpq_gpu), _eri(lpq_cpu), rtol=0.0, atol=2e-7)
 
 
-def test_gpu_factors_independent_of_blocking(diamond):
-    from lib_pprpa.gpu_gdf import gdf_active_factors
+def test_cderi_factors_independent_of_blocking(diamond):
+    from lib_pprpa.gpu_gdf import cderi_active_factors
 
+    gpu_df = _tiered_gdf(diamond)
     mo = diamond.mo_coeff[:, 4:26]
-    ref = gdf_active_factors(diamond.with_df, mo)
-    # a budget of a few MB splits the aux functions and the G vectors into several blocks
-    small = gdf_active_factors(diamond.with_df, mo, max_memory=5_000_000)
-    np.testing.assert_allclose(_eri(small), _eri(ref), rtol=0.0, atol=1e-12)
-
-
-def test_gpu_factors_need_no_ao_cderi():
-    from lib_pprpa.pbc_gdf import make_pprpa_gdf
-
-    mf = _diamond(with_j3c=False)
-    solver = make_pprpa_gdf(mf, channel="pp", nocc_act=8, nvir_act=8, nroot=1, gpu=True)
-    assert mf.with_df._cderi is None
-    assert solver.Lpq.shape[1:] == (16, 16)
-
-
-def test_cderi_factors_match_streamed(diamond):
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
-    from lib_pprpa.gpu_gdf import cderi_active_factors, gdf_active_factors
-
-    gpu_df = make_gpu_gdf_mf(diamond).with_df
-    mo = diamond.mo_coeff[:, 4:26]
-    ref = gdf_active_factors(diamond.with_df, mo)
     lpq = cderi_active_factors(gpu_df, mo)
-    assert lpq.shape == ref.shape and lpq.flags.c_contiguous
-    np.testing.assert_allclose(_eri(lpq), _eri(ref), rtol=0.0, atol=1e-12)
+    assert lpq.flags.c_contiguous
     # a budget of a few MB splits the cderi rows into several blocks
     small = cderi_active_factors(gpu_df, mo, max_memory=2_000_000)
     np.testing.assert_allclose(small, lpq, rtol=0.0, atol=1e-14)
 
 
 def test_make_pprpa_gdf_reads_gpu_df(diamond):
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+    from lib_pprpa.gpu_gdf import cderi_active_factors
     from lib_pprpa.pbc_gdf import make_pprpa_gdf, validate_gdf_context
 
-    gpu_df = make_gpu_gdf_mf(diamond).with_df
+    gpu_df = _tiered_gdf(diamond)
     solver = make_pprpa_gdf(diamond, channel="pp", nocc_act=8, nvir_act=8, nroot=1,
                             gpu_df=gpu_df)
-    streamed = make_pprpa_gdf(diamond, channel="pp", nocc_act=8, nvir_act=8, nroot=1,
-                              gpu=True)
-    np.testing.assert_allclose(_eri(solver.Lpq), _eri(streamed.Lpq), rtol=0.0, atol=1e-12)
+    # nocc 16: the active window is MOs 8..23
+    lpq = cderi_active_factors(gpu_df, diamond.mo_coeff[:, 8:24])
+    np.testing.assert_allclose(_eri(solver.Lpq), _eri(lpq), rtol=0.0, atol=1e-14)
     validate_gdf_context(solver, diamond)
 
 

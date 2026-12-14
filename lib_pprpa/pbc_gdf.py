@@ -208,15 +208,14 @@ def _check_gpu_df(with_df, gpu_df):
         raise ValueError("gpu_df holds no cderi (gpu_df.build())")
 
 
-def _gpu_window(mf, nocc_act, nvir_act, dump_file, gpu_df=None):
-    """The checks of the GPU factor paths (``mf.with_df`` mirrored by ``gpu_df`` when given, no
+def _gpu_window(mf, nocc_act, nvir_act, dump_file, gpu_df):
+    """The checks of the GPU factor paths (``mf.with_df`` mirrored by ``gpu_df``, no
     ``dump_file``), then (with_df, nocc_act, nvir_act, slice of the active orbitals), the
     requests capped by the reference."""
     with_df = validate_gdf_mf(mf)
-    if gpu_df is not None:
-        _check_gpu_df(with_df, gpu_df)
+    _check_gpu_df(with_df, gpu_df)
     if dump_file is not None:
-        raise NotImplementedError("dump_file is written by the CPU (gpu=False) path only")
+        raise NotImplementedError("dump_file is written by the CPU (no gpu_df) path only")
     nocc = int(np.sum(mf.mo_occ) / 2)
     nvir = len(mf.mo_energy) - nocc
     nocc_act = nocc if nocc_act is None else min(nocc, nocc_act)
@@ -225,30 +224,23 @@ def _gpu_window(mf, nocc_act, nvir_act, dump_file, gpu_df=None):
 
 
 def get_pyscf_input_sc_gdf(
-        mf, nocc_act=None, nvir_act=None, dump_file=None, with_dip=False, gpu=False,
-        gpu_df=None):
+        mf, nocc_act=None, nvir_act=None, dump_file=None, with_dip=False, gpu_df=None):
     """Build the Gamma-point GDF ``Lpq`` factors used by the ppRPA operator.
 
-    With ``gpu`` the active factors are built on the GPU without the AO cderi
-    (:func:`lib_pprpa.gpu_gdf.gdf_active_factors`), so ``mf.with_df`` needs only its
-    auxcell (``with_df.build(with_j3c=False)``); ``Lpq`` is then a pinned NumPy array.
-    ``gpu_df``, a built gpu4pyscf GDF mirroring ``mf.with_df`` (the GPU SCF's), implies
-    ``gpu``: the factors are then transformed from its cderi
-    (:func:`lib_pprpa.gpu_gdf.cderi_active_factors`) instead of evaluated again.
+    With ``gpu_df``, a built gpu4pyscf GDF mirroring ``mf.with_df`` (the GPU SCF's), the
+    factors are transformed from its cderi on the GPU
+    (:func:`lib_pprpa.gpu_gdf.cderi_active_factors`); ``Lpq`` is then a pinned NumPy array.
     """
-    if not gpu and gpu_df is None:
+    if gpu_df is None:
         validate_gdf_mf(mf)
         return get_pyscf_input_sc(
             mf, nocc_act=nocc_act, nvir_act=nvir_act, dump_file=dump_file,
             cholesky=False, with_dip=with_dip)
-    from lib_pprpa.gpu_gdf import cderi_active_factors, gdf_active_factors
+    from lib_pprpa.gpu_gdf import cderi_active_factors
 
-    with_df, nocc_act, nvir_act, window = _gpu_window(mf, nocc_act, nvir_act, dump_file, gpu_df)
+    _, nocc_act, nvir_act, window = _gpu_window(mf, nocc_act, nvir_act, dump_file, gpu_df)
     mo_act = np.asarray(mf.mo_coeff)[:, window]
-    if gpu_df is None:
-        lpq = gdf_active_factors(with_df, mo_act, verbose=mf.verbose)
-    else:
-        lpq = cderi_active_factors(gpu_df, mo_act, verbose=mf.verbose)
+    lpq = cderi_active_factors(gpu_df, mo_act, verbose=mf.verbose)
     mo_energy = np.asarray(mf.mo_energy)[window]
     if with_dip:
         mo_dip = calculate_dipole_moment_MO(mf, nocc_act=nocc_act, nvir_act=nvir_act)
@@ -258,14 +250,13 @@ def get_pyscf_input_sc_gdf(
 
 def make_pprpa_gdf(
         mf, channel="pp", nocc_act=None, nvir_act=None, dump_file=None,
-        mu=None, gpu=False, gpu_df=None, operator=None, **davidson_kwargs):
+        mu=None, gpu_df=None, operator=None, **davidson_kwargs):
     """Construct a Davidson ppRPA solver from the reference's periodic GDF.
 
     The returned object is tagged with the exact mean-field/GDF provenance.
     Run ``pprpa.kernel('s')`` or ``pprpa.kernel('t')`` as usual, then evaluate
-    the matching gradient with ``pprpa_gamma_gdf_gpu.Gradients``.  ``gpu`` builds
-    the factors on the GPU, ``gpu_df`` from that GDF's cderi (see
-    :func:`get_pyscf_input_sc_gdf`).
+    the matching gradient with ``pprpa_gamma_gdf_gpu.Gradients``.  With ``gpu_df``
+    the factors come from that GDF's cderi on the GPU (see :func:`get_pyscf_input_sc_gdf`).
 
     With ``operator`` ('s' or 't', needs ``gpu_df``) the solver instead runs on the GPU pair
     operator of that multiplicity, built from packed factors made on the device from the cderi
@@ -275,7 +266,7 @@ def make_pprpa_gdf(
     """
     if operator is None:
         nocc, mo_energy, lpq = get_pyscf_input_sc_gdf(
-            mf, nocc_act=nocc_act, nvir_act=nvir_act, dump_file=dump_file, gpu=gpu,
+            mf, nocc_act=nocc_act, nvir_act=nvir_act, dump_file=dump_file,
             gpu_df=gpu_df)
         pprpa = ppRPA_Davidson(
             nocc, mo_energy, lpq, channel=channel, **davidson_kwargs)

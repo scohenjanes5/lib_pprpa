@@ -23,11 +23,10 @@ from gpu4pyscf.df.grad.rhf import factorize_dm
 from gpu4pyscf.df.int3c2e_bdiv import _split_l_ctr_pattern, get_ao_pair_loc
 from gpu4pyscf.gto.mole import RysIntEnvVars, _scale_sp_ctr_coeff
 from gpu4pyscf.pbc.df import aft_jk, ft_ao
-from gpu4pyscf.pbc.df.grad.rhf import _gen_metric_solver, _get_shl_pair_batch_size
+from gpu4pyscf.pbc.df.grad.rhf import _get_shl_pair_batch_size
 from gpu4pyscf.pbc.df.int2c2e import Int2c2eOpt, _estimate_sr_2c2e_rcut
 from gpu4pyscf.pbc.df.int3c2e import (MAX_IMGS_PER_TASK, POOL_SIZE, int3c2e_scheme,
                                       libpbc)
-from gpu4pyscf.pbc.df.rsdf_builder import LINEAR_DEP_THR
 from gpu4pyscf.pbc.grad.rhf import contract_h1e_dm
 from gpu4pyscf.pbc.grad.rks_stress import (
     _get_weighted_coulG_strain_derivatives as get_wcoulG)
@@ -41,6 +40,11 @@ from lib_pprpa.gpu_mem import free_bytes, plan_budget
 __all__ = ['ejk_derivatives']
 
 
+def _rows(row_bytes, share):
+    '''Rows of ``row_bytes`` within ``share`` of the planned free device memory.'''
+    return int(share * plan_budget(free_bytes()) // row_bytes)
+
+
 def _aux_batch_size(auxcell, row_bytes, budget):
     '''Auxiliary functions per batch of an int3c2e pass, rows of ``row_bytes`` within
     ``budget`` bytes: at least the Cartesian functions of one shell of the highest l, the
@@ -52,24 +56,22 @@ def _aux_batch_size(auxcell, row_bytes, budget):
     return max(nf_max, min(naux, POOL_SIZE - 1, int(budget // row_bytes)))
 
 
-def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
-                    linear_dep_threshold=LINEAR_DEP_THR, with_df=None, release_cderi=False):
+def ejk_derivatives(int3c2e_opt, with_df, terms, cross_terms=(), verbose=None,
+                    release_cderi=False):
     '''Nuclear (natm, 3) and strain (3, 3) derivatives of
     sum_t weight_t * (j_factor_t E_J[dm_t] - k_factor_t/2 E_K[dm_t]) per cell, each term as
     gpu4pyscf's ``pbc.df.grad.rhf._get_ejk_derivatives(int3c2e_opt, dm, hermi, j_factor,
     k_factor, exxdiv, omega=0)``.
 
+    with_df : a gpu4pyscf GDF object of the same cell and auxiliary basis whose cderi
+        L = C^T (raw|pq) ``lib_pprpa.gpu_gdf.build_tiered_gdf`` built.  The fit of the densities,
+        metric applied, is read from it (C L.dm, C a^T L b, :func:`lib_pprpa.gpu_gdf.cderi_fit`)
+        with the metric factor C its store keeps (:func:`lib_pprpa.gpu_gdf.cderi_metric_factor`).
     terms : iterable of (dm, hermi, j_factor, k_factor, exxdiv, weight); dm a real (nao, nao)
         density, symmetric for hermi=1, antisymmetric for hermi=2 (no Coulomb energy).
     cross_terms : iterable of (dm, dm2, k_factor, exxdiv, weight), the derivative of
         weight * (-k_factor/2) Tr[dm K(dm2)], the cross part of the exchange term of dm + dm2;
         dm and dm2 real symmetric, dm low rank (it is factorised).
-    with_df : a gpu4pyscf GDF object of the same cell, auxiliary basis and metric threshold
-        whose cderi L = C^T (raw|pq) ``lib_pprpa.gpu_gdf.build_tiered_gdf`` built.  The fit of
-        the densities, metric applied, is then read from it (C L.dm, C a^T L b,
-        :func:`lib_pprpa.gpu_gdf.cderi_fit`) instead of evaluated with the 0th-order integrals;
-        C is the eigendecomposed metric factor the cderi was fitted with, which its store keeps
-        (:func:`lib_pprpa.gpu_gdf.cderi_metric_factor`).
     release_cderi : free the device rows of with_df's :class:`lib_pprpa.gpu_gdf.TieredCderi`
         once the fit is read (``release_device``), for the Fourier blocks that follow.
     '''
@@ -117,12 +119,10 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
                        cp.asarray(dm2, dtype=np.float64), exxdiv))
     if not jterms and not kterms and not xterms:
         return np.zeros((cell.natm, 3)), np.zeros((3, 3))
-    nocc2 = sum(fl.shape[1]**2 for fl, *_ in kterms)
     noccmax = max([fl.shape[1] for fl, *_ in kterms], default=1)
     nj = len(jterms)
     # the cross terms' fits (P|p R_i) are kept in the original AO order, nao_orig rows
     nao_orig = cell.cell.nao
-    nxr = sum(rf.shape[1] for rf, *_ in xterms)
     rxmax = max([rf.shape[1] for rf, *_ in xterms], default=0)
 
     pair_addresses = int3c2e_opt.pair_and_diag_indices(
@@ -155,10 +155,9 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
     wcoulG_LR1[:,:,0] += wcoulG_SR_at_G0 * cp.eye(3)
 
     def g_block_size():
-        mem_avail = free_bytes()
         Gsize = (max(nao**2, naux) + max(nao*noccmax, naux) + naux + nao_pair
                  + nao**2 + noccmax**2 + 2*nao*rxmax)
-        Gblksize = min(int(mem_avail*.8//(Gsize*16))//32*32, ngrids)
+        Gblksize = min(_rows(Gsize*16, .8)//32*32, ngrids)
         if Gblksize < 1:
             raise RuntimeError('Insufficient GPU memory for GDF Fourier buffers')
         return Gblksize
@@ -179,98 +178,30 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
         # C^T (pq|G) factor: the product's sorted AO rows to the original order, (nao_orig, r, G)
         return cell.apply_CT_dot(contract('pqG,qi->piG', pqG, factor), axis=0)
 
-    if with_df is None:
-        # 0th-order integrals: the SR 3c2e fit, j2c and the LR fit, then the metric
-        mem_free = free_bytes()
-        mem_avail = mem_free - naux*(nocc2 + nao_orig*nxr)*8 - nao**2*8*(nj+1)
-        batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
-        blksize = max(1, min(naux, int(mem_avail*.4/((nao**2 + nao*rxmax)*2*8))//8*8))
-        log.debug1('%.3f GB free memory: SR 3c2e fit batch_size=%d blksize=%d',
-                   mem_free*1e-9, batch_size, blksize)
-        eval_j3c, _, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
-            aux_batch_size=batch_size, cart=True)
-        # SR 3c2e: (P|dm) of the Coulomb terms and (P|l_i r_j) of the exchange terms
-        rho = cp.zeros((nj, naux))
-        j3c_oo = [cp.empty((naux, fl.shape[1], fl.shape[1])) for fl, *_ in kterms]
-        qt = [cp.empty((naux, nao_orig, rf.shape[1])) for rf, *_ in xterms]
-        aux0 = aux1 = 0
-        j3c_full = cp.zeros((nao, nao, blksize))
-        buf = cp.empty((batch_size, nao_pair))
-        for kbatch in range(len(aux_offsets) - 1):
-            compressed = eval_j3c(aux_batch_id=kbatch, out=buf)[:,0,:]
-            for k0, k1 in lib.prange(0, compressed.shape[1], blksize):
-                dk = k1 - k0
-                aux0, aux1 = aux1, aux1 + dk
-                j3c = j3c_full[:,:,:dk]
-                j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed[:,k0:k1]
-                if nj:
-                    rho[:,aux0:aux1] = jdms.dot(j3c.reshape(nao*nao, dk))
-                for (factor_l, factor_r, *_), oo in zip(kterms, j3c_oo):
-                    tmp = contract('pqr,pi->iqr', j3c, factor_r)
-                    contract('iqr,qj->rij', tmp, factor_l, out=oo[aux0:aux1])
-                for (_, rf_s, *_), q in zip(xterms, qt):
-                    q[aux0:aux1] = cell.apply_CT_dot(
-                        contract('pqr,qi->rpi', j3c, rf_s), axis=1)
-        j3c_full = buf = eval_j3c = j3c = tmp = compressed = None
-        t0 = log.timer_debug1('contract dm', *t0)
-
-        j2c = int2c2e_opt.int2c2e(sort_output=False)
-        Gblksize = g_block_size()
-        for p0, p1 in lib.prange(0, ngrids, Gblksize):
-            nGv = p1 - p0
-            auxG = ft_ao.ft_ao(auxcell, Gv[p0:p1]).T
-            auxGw = (auxG * wcoulG_LR0[p0:p1]).view(np.float64)
-            contract('iG,jG->ij', auxG.view(np.float64), auxGw, beta=1, out=j2c)
-            # conj((r|G)^{[0]}) (ij|G)^{[0]}
-            pqG = pq_g(p0, p1)
-            if nj:
-                rhoG = jdms.dot(pqG.reshape(nao*nao, nGv*2))
-                rho += rhoG.dot(auxGw.T)
-            for (factor_l, factor_r, *_), oo in zip(kterms, j3c_oo):
-                contract('rG,ijG->rij', auxGw, ij_g(pqG, factor_l, factor_r), beta=1, out=oo)
-            for (_, rf_s, *_), q in zip(xterms, qt):
-                contract('rG,piG->rpi', auxGw, lam_r(pqG, rf_s), beta=1, out=q)
-        pqG = auxG = auxGw = rhoG = None
-
-        ################################
-        # (d/dX P|Q) contributions
-        j2c = auxcell.apply_CT_mat_C(j2c)
-        if auxcell.cell.cart:
-            raise NotImplementedError
-        aux_coeff = cp.asarray(auxcell.ctr_coeff)
-        solve_j2c = _gen_metric_solver(j2c, linear_dep_threshold, auxcell.dimension)
-        metric = aux_coeff.dot(solve_j2c(aux_coeff.T))
-        j2c = aux_coeff = solve_j2c = None
-        # the metric acts on the auxiliary index only: transform the exchange blocks in place
-        dm_oo = [_aux_apply(metric, oo, out=oo) for oo in j3c_oo]
-        qt = [_aux_apply(metric, q, out=q) for q in qt]
-        auxvec = rho.dot(metric.T)          # fitted Coulomb densities, (nj, naux)
-        metric = rho = j3c_oo = None
-    else:
-        # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.), with
-        # the C the rows were fitted with
-        aux_coeff = cderi_metric_factor(with_df)
-        if aux_coeff.shape[0] != naux:
-            raise ValueError("with_df's auxiliary basis is not the integrals' one")
-        # the blocks hold naux rows, so C applies in place to the fit's leading rows; a cross
-        # term's fit is the half transform L R
-        blocks = ([cp.empty((naux, fl.shape[1], fl.shape[1])) for fl, *_ in kterms]
-                  + [cp.empty((naux, nao_orig, rf.shape[1])) for rf, *_ in xterms])
-        rho_df = cderi_fit(with_df, jdms_orig, kpairs_orig + [(None, rf) for rf, *_ in xterms],
-                           verbose=verbose, out=blocks)[0]
-        if release_cderi:
-            with_df._cderi[0].release_device()
-        if rho_df.shape[1] != aux_coeff.shape[1]:
-            raise ValueError('with_df: its cderi was fitted with another metric truncation')
-        aux_coeff = cp.asarray(aux_coeff)
-        auxvec = rho_df.dot(aux_coeff.T)
-        rho_df = None
-        nfit = aux_coeff.shape[1]
-        for blk in blocks:
-            _aux_apply(aux_coeff, blk[:nfit], out=blk)
-        dm_oo, qt = blocks[:len(kterms)], blocks[len(kterms):]
-        blocks = aux_coeff = None
-        t0 = log.timer_debug1('fit from the cderi', *t0)
+    # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.), with
+    # the C the rows were fitted with
+    aux_coeff = cderi_metric_factor(with_df)
+    if aux_coeff.shape[0] != naux:
+        raise ValueError("with_df's auxiliary basis is not the integrals' one")
+    # the blocks hold naux rows, so C applies in place to the fit's leading rows; a cross
+    # term's fit is the half transform L R
+    blocks = ([cp.empty((naux, fl.shape[1], fl.shape[1])) for fl, *_ in kterms]
+              + [cp.empty((naux, nao_orig, rf.shape[1])) for rf, *_ in xterms])
+    rho_df = cderi_fit(with_df, jdms_orig, kpairs_orig + [(None, rf) for rf, *_ in xterms],
+                       verbose=verbose, out=blocks)[0]
+    if release_cderi:
+        with_df._cderi[0].release_device()
+    if rho_df.shape[1] != aux_coeff.shape[1]:
+        raise ValueError('with_df: its cderi was fitted with another metric truncation')
+    aux_coeff = cp.asarray(aux_coeff)
+    auxvec = rho_df.dot(aux_coeff.T)
+    rho_df = None
+    nfit = aux_coeff.shape[1]
+    for blk in blocks:
+        _aux_apply(aux_coeff, blk[:nfit], out=blk)
+    dm_oo, qt = blocks[:len(kterms)], blocks[len(kterms):]
+    blocks = aux_coeff = None
+    t0 = log.timer_debug1('fit from the cderi', *t0)
     jw = cp.asarray([w for _, w in jterms])
 
     dm_aux = contract('ti,tj->ij', auxvec * jw[:,None], auxvec) if nj else cp.zeros((naux, naux))
@@ -396,13 +327,10 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
     # weight w, one temporary as large (the contraction into w, w + w^T), the exchange
     # half-transform (a cross term's: its fit back in the sorted AO order) and the compressed
     # slice cp.take writes.
-    mem_free = free_bytes()
-    mem_avail = plan_budget(mem_free)
-    batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
-    blksize = max(1, min(naux, int(mem_avail*.4/((2*nao**2 + nao*max(noccmax, rxmax)
-                                                  + nao_pair)*8)) // 8*8))
-    log.debug1('%.3f GB free memory: SR int3c2e derivative batch_size=%d blksize=%d',
-               mem_free*1e-9, batch_size, blksize)
+    batch_size = _aux_batch_size(auxcell, nao_pair*8, .5*plan_budget(free_bytes()))
+    blksize = max(1, min(naux, _rows((2*nao**2 + nao*max(noccmax, rxmax) + nao_pair)*8, .4)
+                         // 8*8))
+    log.debug1('SR int3c2e derivative batch_size=%d blksize=%d', batch_size, blksize)
     l_ctr_aux_offsets = np.append(0, np.cumsum(auxcell.l_ctr_counts))
     l_ctr_aux_offsets, uniq_l_ctr_aux = _split_l_ctr_pattern(
         l_ctr_aux_offsets, auxcell.uniq_l_ctr, batch_size)
@@ -510,7 +438,7 @@ def _cross_fit(q, dm2, ew, alpha, dm_aux):
     nao, r) of a cross term, then q[r] <- dm2 q[r] in place, in slices within the free memory.'''
     naux, nao, r = q.shape
     q_f = q.reshape(naux, nao * r)
-    step = min(naux, max(1, int(free_bytes()*.4 // (nao*r*8))))
+    step = min(naux, max(1, _rows(nao*r*8, .4)))
     for s0, s1 in lib.prange(0, naux, step):
         y = contract('pq,sqi->spi', dm2, q[s0:s1])
         y *= ew
@@ -525,7 +453,7 @@ def _aux_apply(m, blk, out=None):
     ni, nj = blk.shape[1], blk.shape[2]
     if out is None:
         out = cp.empty((m.shape[0], ni, nj))
-    step = min(ni, max(1, int(free_bytes()*.4 // (m.shape[0]*nj*8))))
+    step = min(ni, max(1, _rows(m.shape[0]*nj*8, .4)))
     for i0, i1 in lib.prange(0, ni, step):
         out[:, i0:i1] = contract('uv,vij->uij', m, blk[:, i0:i1])
     return out

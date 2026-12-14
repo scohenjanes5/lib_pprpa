@@ -1,27 +1,23 @@
-'''Gamma-point GDF factors L[P, p, q] of the active orbitals on the GPU.
+'''Gamma-point GDF on the GPU from the compressed AO cderi of a built gpu4pyscf GDF.
 
-:func:`gdf_active_factors` evaluates the integrals of gpu4pyscf's GDF build
-(``rsdf_builder.compressed_cderi_j_only``) one block of auxiliary functions at a time, without
-the AO cderi.  The ``cderi_*`` functions read the compressed AO cderi of a built gpu4pyscf GDF
-instead, which :func:`build_tiered_gdf` can split between device memory, mapped host memory and
-a scratch file (:class:`TieredCderi`).  Real orbitals, 3D cells, Gamma point only.
+The ``cderi_*`` functions read it (active-orbital factors L[P, p, q], pair factors, fits of
+densities); :func:`build_tiered_gdf` builds it and can split it between device memory, mapped
+host memory and a scratch file (:class:`TieredCderi`).  Real orbitals, 3D cells, Gamma point.
 '''
 
-import copy
 import os
 import tempfile
 import weakref
 
 import numpy as np
 import cupy as cp
-from cupy import cublas
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc.df.df import make_auxcell
 from pyscf.pbc.lib.kpts_helper import is_zero
 from gpu4pyscf.lib.cupy_helper import empty_mapped
 from gpu4pyscf.pbc.df import ft_ao
-from gpu4pyscf.pbc.df.int3c2e import POOL_SIZE, SRInt3c2eOpt
+from gpu4pyscf.pbc.df.int3c2e import SRInt3c2eOpt
 from gpu4pyscf.pbc.df.rsdf_builder import (_guess_omega, _precontract_j2c_aux_coeff,
                                            _weighted_coulG_kpts)
 
@@ -31,7 +27,7 @@ from lib_pprpa.pprpa_eri_gpu import gdf_pair_factors
 
 __all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_blocks',
            'cderi_fit', 'cderi_metric_factor', 'cderi_pair_exchange', 'cderi_pair_factors',
-           'gamma_cderi', 'gdf_active_factors']
+           'gamma_cderi']
 
 # cudaMemcpyDefault: the direction follows from the (unified) addresses
 _MEMCPY_DEFAULT = 4
@@ -43,8 +39,8 @@ _HOST_RESERVE = 0.1
 # G vectors per long-range block are a multiple of this (gpu4pyscf's Gblksize alignment).
 _G_ALIGN = 32
 
-# src[P * sp + k * sk] (AO pair P of a batch; function or G vector k) into the symmetric AO
-# slab slab[k, i, j] = slab[k, j, i], (i, j) = (rows[P], cols[P]); one thread per (k, P)
+# src[P * sp + k * sk] (AO pair P of cderi row k) into the symmetric AO slab
+# slab[k, i, j] = slab[k, j, i], (i, j) = (rows[P], cols[P]); one thread per (k, P)
 _SCATTER = cp.ElementwiseKernel(
     'raw T src, raw int64 rows, raw int64 cols, int64 npair, int64 sp, int64 sk, int64 nao',
     'raw T slab',
@@ -58,122 +54,6 @@ _SCATTER = cp.ElementwiseKernel(
     'pprpa_gdf_scatter_pairs')
 
 
-def gdf_active_factors(with_df, mo_act, max_memory=None, verbose=None):
-    '''GDF factors of the active orbitals ``mo_act`` (nao, n) for the auxiliary basis of the
-    PySCF GDF object ``with_df`` (its ``auxcell`` built, ``with_j3c`` not needed).
-
-    Kwargs:
-        max_memory : device bytes the blocks may fill (default: the free device memory).
-    Returns:
-        A pinned NumPy array (naux, n, n), with (P|pq) = sum_P L[P, p, q] L[P, r, s].
-    '''
-    cell = with_df.cell
-    log = logger.new_logger(cell, verbose)
-    t0 = log.init_timer()
-    if with_df.auxcell is None:
-        raise ValueError('with_df.auxcell is not built (with_df.build(with_j3c=False))')
-    if cell.dimension != 3:
-        raise NotImplementedError('gdf_active_factors supports 3D cells only')
-    auxcell = make_auxcell(cell, copy.deepcopy(with_df.auxcell.basis), None)
-    opt, rsdf_omega, aux_coeff = _rsdf_setup(cell, auxcell, with_df.linear_dep_threshold)
-    scell = opt.cell
-    naux_cart, naux = aux_coeff.shape
-    nao = cell.nao
-    rows, cols = cp.divmod(cp.asarray(opt.pair_and_diag_indices()[0], dtype=np.int64), nao)
-    C = cp.asarray(mo_act, dtype=np.float64)
-    n = C.shape[1]
-    ip, iq = cp.tril_indices(n)
-    npq = ip.size
-    agg = scell.aggregate_shl_pairs(opt.bas_ij_cache, ft_ao.ft_ao_scheme()[0])
-    raw = cp.zeros((naux_cart, npq))
-
-    def budget():
-        return plan_budget(free_bytes()) if max_memory is None else int(max_memory)
-
-    # short range.  An int3c2e launch costs a large fixed part, so the launches are as few as
-    # the memory allows: all AO pairs in one batch, and aux groups of the most functions whose
-    # launch output (nao_pairs each) and slab (nao^2 each) fit.  gpu4pyscf takes the whole aux
-    # basis in one launch only without an aux_batch_size (any value groups it per l pattern),
-    # and caps a launch at POOL_SIZE aux shells.
-    pair_blk = rows.size
-    aux_blk = budget() // (8 * (nao * nao + pair_blk))
-    if aux_blk < 1:
-        raise MemoryError('GDF active factors: no room for one aux function')
-    aux_batch = None if aux_blk >= naux_cart else min(aux_blk, POOL_SIZE)
-    eval_j3c, _, pair_offsets, aux_offsets = opt.int3c2e_evaluator(
-        ao_pair_batch_size=pair_blk, aux_batch_size=aux_batch, bas_ij_aggregated=agg)[:4]
-    pair_offsets = np.asarray(pair_offsets)
-    aux_offsets = np.asarray(aux_offsets)
-    batch_max = int(np.diff(pair_offsets).max())
-    group_max = int(np.diff(aux_offsets).max())
-    buf = cp.empty(batch_max * group_max)
-    aux_blk = budget() // (8 * nao * nao)
-    if aux_blk < group_max:
-        raise MemoryError(f'GDF active factors: no room for an aux group of {group_max}')
-    blocks = _aux_blocks(aux_offsets, aux_blk)
-    log.debug('GDF active factors: naux=%d (raw %d) nao_pairs=%d n=%d, %d aux blocks of <= %d, '
-              '%d pair batches', naux, naux_cart, rows.size, n, len(blocks), aux_blk,
-              len(pair_offsets) - 1)
-    for g0, g1 in blocks:
-        a0, a1 = int(aux_offsets[g0]), int(aux_offsets[g1])
-        slab = cp.zeros((a1 - a0, nao, nao))
-        for b in range(len(pair_offsets) - 1):
-            p0, p1 = pair_offsets[b], pair_offsets[b + 1]
-            for g in range(g0, g1):
-                j3c = eval_j3c(shl_pair_batch_id=b, aux_batch_id=g, out=buf)
-                _scatter_pairs(slab[int(aux_offsets[g]) - a0:], j3c, rows[p0:p1], cols[p0:p1])
-        for k in range(a1 - a0):
-            raw[a0 + k] = (C.T @ (slab[k] @ C))[ip, iq]
-        slab = None
-    buf = eval_j3c = None
-    t0 = log.timer('GDF active factors, short range', *t0)
-
-    # long range, once: sum_G conj(FT[P](G)) coulG(G) FT[pq](G), FT[pq] from the AO pairs
-    mesh = opt.mesh
-    Gv, auxG = _lr_aux(opt, rsdf_omega)
-    eval_ft = _ft_evaluator(opt, pair_blk, agg, pair_offsets)
-    Cz = C.astype(np.complex128)
-    # per G vector: its complex AO slab, the FT batch, rho with its real and imaginary
-    # copies, and those of the auxG column, for the two real GEMMs
-    gblk = (budget() // (16 * (nao * nao + batch_max + 2 * npq + naux_cart))
-            // _G_ALIGN * _G_ALIGN)
-    if gblk < _G_ALIGN:
-        raise MemoryError(f'GDF active factors: no room for {_G_ALIGN} G vectors')
-    log.debug('GDF active factors: LR mesh %s, %d G vectors in blocks of %d',
-              list(mesh), len(Gv), gblk)
-    for G0, G1 in lib.prange(0, len(Gv), gblk):
-        slab = cp.zeros((G1 - G0, nao, nao), dtype=np.complex128)
-        for b in range(len(pair_offsets) - 1):
-            p0, p1 = pair_offsets[b], pair_offsets[b + 1]
-            _scatter_pairs(slab, eval_ft(Gv[G0:G1], b), rows[p0:p1], cols[p0:p1])
-        rho = cp.empty((G1 - G0, npq), dtype=np.complex128)
-        for k in range(G1 - G0):
-            rho[k] = (Cz.T @ (slab[k] @ Cz))[ip, iq]
-        slab = None
-        # raw += Re(auxG rho) = auxG.real rho.real - auxG.imag rho.imag
-        A = auxG[:, G0:G1]
-        cublas.gemm('N', 'N', cp.ascontiguousarray(A.real), cp.ascontiguousarray(rho.real),
-                    out=raw, beta=1.0)
-        cublas.gemm('N', 'N', cp.ascontiguousarray(A.imag), cp.ascontiguousarray(rho.imag),
-                    out=raw, alpha=-1.0, beta=1.0)
-        rho = None
-    auxG = eval_ft = None
-    t0 = log.timer('GDF active factors, long range', *t0)
-
-    # metric, in aux rows; unpacked to (naux, n, n) on the device before the copy out
-    out = empty_pinned((naux, n, n))
-    rblk = max(1, budget() // (8 * (npq + n * n)))
-    for r0, r1 in lib.prange(0, naux, rblk):
-        Lr = aux_coeff[:, r0:r1].T @ raw
-        full = cp.empty((r1 - r0, n, n))
-        full[:, ip, iq] = Lr
-        full[:, iq, ip] = Lr
-        full.get(out=out[r0:r1])
-        Lr = full = None
-    log.timer('GDF active factors, metric', *t0)
-    return out
-
-
 def cderi_active_factors(gpu_df, mo_act, max_memory=None, verbose=None):
     '''GDF factors of the active orbitals ``mo_act`` (nao, n) from the compressed AO cderi of a
     built gpu4pyscf Gamma-point GDF object ``gpu_df`` (``gpu_df.build()``, as its SCF does).
@@ -185,7 +65,7 @@ def cderi_active_factors(gpu_df, mo_act, max_memory=None, verbose=None):
     Kwargs:
         max_memory : device bytes the blocks may fill (default: the free device memory).
     Returns:
-        A pinned NumPy array (naux, n, n), as :func:`gdf_active_factors`.
+        A pinned NumPy array (naux, n, n), with (P|pq) = sum_P L[P, p, q] L[P, r, s].
     '''
     log = logger.new_logger(gpu_df.cell, verbose)
     t0 = log.init_timer()
@@ -517,14 +397,11 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
     return gpu_df
 
 
-def _scatter_pairs(slab, src, rows, cols, pair_major=True):
-    '''Write the AO pairs of ``src`` into slab[k], both triangles: src (npair, ..., nk) pair-major
-    (an int3c2e or Fourier batch) or (nk, npair) function-major (cderi rows).'''
+def _scatter_pairs(slab, src, rows, cols):
+    '''Write the AO pairs of the cderi rows ``src`` (nk, npair) into slab[k], both triangles.'''
     src = cp.ascontiguousarray(src)
     npair = rows.size
-    nk = src.size // npair
-    sp, sk = (nk, 1) if pair_major else (1, npair)
-    _SCATTER(src, rows, cols, npair, sp, sk, slab.shape[-1], slab, size=src.size)
+    _SCATTER(src, rows, cols, npair, 1, npair, slab.shape[-1], slab, size=src.size)
 
 
 def _rsdf_setup(cell, auxcell, linear_dep_threshold):
@@ -598,7 +475,7 @@ def cderi_blocks(gpu_df, per_row=0, q0=0, q1=None, unpack=True, packed=False, ma
         s = None
         if unpack:
             s = slab[:p1 - p0]
-            _scatter_pairs(s, blk, rows, cols, pair_major=False)
+            _scatter_pairs(s, blk, rows, cols)
         if not packed:
             blk = None
         yield p0, p1, blk, s
@@ -611,15 +488,3 @@ def _mo_transform(slabs, C):
     for k in range(len(slabs)):
         out[k] = C.T @ (slabs[k] @ C)
     return out
-
-
-def _aux_blocks(aux_offsets, aux_blk):
-    '''[(g0, g1)]: runs of whole aux groups with at most ``aux_blk`` functions each.'''
-    blocks, g0, ngroup = [], 0, len(aux_offsets) - 1
-    while g0 < ngroup:
-        g1 = g0 + 1
-        while g1 < ngroup and aux_offsets[g1 + 1] - aux_offsets[g0] <= aux_blk:
-            g1 += 1
-        blocks.append((g0, g1))
-        g0 = g1
-    return blocks

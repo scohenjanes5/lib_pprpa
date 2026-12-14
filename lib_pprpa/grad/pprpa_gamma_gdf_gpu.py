@@ -144,9 +144,8 @@ class _GDFDerivativeEngine:
         for dm, dm2, *_ in cross_terms:
             if dm.shape != (nao, nao) or dm2.shape != (nao, nao):
                 raise ValueError(f"GDF derivative densities must be ({nao}, {nao})")
-        return np.asarray(ejk_derivatives(
-            self.opt, terms, cross_terms, linear_dep_threshold=self.linear_dep_threshold,
-            with_df=self.gpu_mf.with_df, release_cderi=release_cderi)[0])
+        return np.asarray(ejk_derivatives(self.opt, self.gpu_mf.with_df, terms, cross_terms,
+                                          release_cderi=release_cderi)[0])
 
 
 def grad_elec(pprpa_grad, xy, mult, atmlst=None):
