@@ -49,6 +49,7 @@ from lib_pprpa.grad.grad_utils import get_xy_full
 from lib_pprpa.gpu_coulomb import ao_project, exchange_coulG
 from lib_pprpa.gpu_emulation import emulation_available, fp64_emulation
 from lib_pprpa.gpu_exchange import reference_exchange_force
+from lib_pprpa.gpu_gdf_response import gdf_jk
 from lib_pprpa.gpu_mem import pooled
 from lib_pprpa.gpu_pairing_force import pair_potential_lowrank, pairing_k_force_lowrank
 from lib_pprpa.gpu_response import fused_response
@@ -67,14 +68,30 @@ def _fused_applies(kmf):
             and ni._xc_type(kmf.xc) in ('LDA', 'GGA'))
 
 
+def _gdf_fused_applies(kmf):
+    '''``fused_response`` with ``gpu_gdf_response.gdf_jk`` covers this KRKS: KNumInt on uniform
+    grids, a Gamma GDF with its cderi, LDA/GGA and their global hybrids.'''
+    from gpu4pyscf.pbc.df.df import GDF
+    from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
+    from gpu4pyscf.pbc.dft.numint import KNumInt
+    ni = kmf._numint
+    return (type(ni) is KNumInt and isinstance(kmf.grids, UniformGrids)
+            and type(kmf.with_df) is GDF and kmf.with_df._cderi is not None
+            and kmf.j_engine is None and kmf.rsjk is None
+            and ni._xc_type(kmf.xc) in ('LDA', 'GGA')
+            and abs(ni.rsh_and_hybrid_coeff(kmf.xc)[0]) < 1e-12)
+
+
 def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     """GPU CPHF response (``singlet=None, hermi=1``) for Gamma KS.
 
     LDA/GGA (and their hybrids) on the uniform-grid KNumInt with FFTDF run as
     ``gpu_response.fused_response`` (J inside the fxc pass, exact exchange from the MO
     factors of D, and with ``ket`` only V @ ket, the columns the CPHF iterations
-    use); everything else (MGGA, GDF, RSJK, other integrators) runs gpu4pyscf's
-    ``KRKS.gen_response``.  Both cache the XC kernel once.  ``vresp(dm, ket=None)``:
+    use); with a Gamma GDF (and its global hybrids) J and K come from one pass over its cderi
+    per call (``gpu_gdf_response.gdf_jk``); everything else (MGGA, RSJK, other integrators)
+    runs gpu4pyscf's ``KRKS.gen_response``.  Both cache the XC kernel once.
+    ``vresp(dm, ket=None, cross=None)``, dm (nao, nao) or a stack (n, nao, nao):
     NumPy in -> NumPy out, CuPy in -> CuPy out.  ``vresp.reference_xc`` is the fused
     response's (rho, vxc, fxc) of the reference density (``xc_deriv_contracted``), else
     None.  With
@@ -125,12 +142,15 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     if _fused_applies(kmf):
         respond = fused_response(cell, kmf)
         reference_xc = respond.reference_xc
+    elif _gdf_fused_applies(kmf):
+        respond = fused_response(cell, kmf, jk=gdf_jk(kmf))
+        reference_xc = respond.reference_xc
     else:
         reference_xc = None
         native_vresp = kmf.gen_response(singlet=None, hermi=1)
 
         def respond(dmg, ket=None, cross=None):
-            v = native_vresp(dmg.reshape(1, 1, nao, nao))[0, 0]
+            v = native_vresp(dmg.reshape(-1, 1, nao, nao))[:, 0].reshape(dmg.shape)
             return v if ket is None else v @ ket
 
     def vresp(dm, ket=None, cross=None):
@@ -139,9 +159,9 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
         # iteration.  NumPy in -> NumPy out, unchanged, for every other caller.
         want_device = isinstance(dm, cp.ndarray)
         dmg = cp.asarray(dm)
-        if dmg.shape != (nao, nao):
+        if dmg.shape[-2:] != (nao, nao) or dmg.ndim not in (2, 3):
             raise ValueError(
-                f"Gamma CPHF response expects ({nao}, {nao}); got {dmg.shape}")
+                f"Gamma CPHF response expects ({nao}, {nao}) or a stack; got {dmg.shape}")
         with fp64_emulation(strategy):
             v = respond(dmg, None if ket is None else cp.asarray(ket),
                         None if cross is None else cp.asarray(cross))
@@ -150,6 +170,7 @@ def make_gpu_vresp(cell, mf, gpu_mf=None, emulate=True):
     vresp.accepts_device_arrays = True
     vresp.accepts_ket = True
     vresp.accepts_cross = True
+    vresp.accepts_stack = True
     vresp.reference_xc = reference_xc
     return vresp
 

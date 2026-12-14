@@ -63,9 +63,29 @@ def _eri(lpq):
     return np.einsum("Lpq,Lrs->pqrs", lpq, lpq)
 
 
+def _assert_same_fit(rows, ref):
+    """Two cderi of the same GDF fit the same ERIs (L^T L).  The rows themselves are not compared:
+    a tiered build applies the metric factor in other GEMM shapes than gpu4pyscf's, and with this
+    near-singular metric (linear_dep_threshold 1e-10) the summation order moves rows by up to
+    4.1e-12 on an H200 (0 on an RTX 5000 Ada; gpu4pyscf's own build is bitwise reproducible),
+    while the fitted ERIs (max 0.2) agree to 3.7e-15 there."""
+    assert rows.shape == ref.shape
+    np.testing.assert_allclose(rows.T @ rows, ref.T @ ref, rtol=0.0, atol=1e-13)
+
+
+def _stock_gdf(diamond):
+    """The GPU GDF of ``diamond`` from gpu4pyscf's own build (make_gpu_gdf_mf builds through
+    build_tiered_gdf)."""
+    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+
+    stock = copy.copy(make_gpu_gdf_mf(diamond).with_df)
+    stock.reset()
+    stock.build(j_only=False)
+    return stock
+
+
 def test_gpu_factors_reproduce_gdf_integrals(diamond):
     import cupy as cp
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.pbc_gdf import get_pyscf_input_sc_gdf
 
     nocc, moe, lpq_cpu = get_pyscf_input_sc_gdf(diamond, nocc_act=12, nvir_act=10)
@@ -78,7 +98,7 @@ def test_gpu_factors_reproduce_gdf_integrals(diamond):
     C = cp.asarray(diamond.mo_coeff[:, 4:26])
     lpq_stock = cp.concatenate([
         cp.matmul(C.T, cp.matmul(L, C)) for L, _, _ in
-        make_gpu_gdf_mf(diamond).with_df.loop_gamma_point(64)]).get()
+        _stock_gdf(diamond).loop_gamma_point(64)]).get()
     np.testing.assert_allclose(_eri(lpq_gpu), _eri(lpq_stock), rtol=0.0, atol=1e-12)
     # gpu4pyscf's and PySCF's GDF builders differ at ~1e-7 here (screening at precision 1e-8)
     np.testing.assert_allclose(_eri(lpq_gpu), _eri(lpq_cpu), rtol=0.0, atol=2e-7)
@@ -134,10 +154,9 @@ def test_make_pprpa_gdf_reads_gpu_df(diamond):
 def _tiered_twin(diamond, tmp_path, ndev, nhost):
     """The stock GPU GDF of ``diamond`` and a tiered twin with ndev device rows, nhost host rows
     and the rest in a scratch file under tmp_path."""
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.gpu_gdf import build_tiered_gdf
 
-    stock = make_gpu_gdf_mf(diamond).with_df
+    stock = _stock_gdf(diamond)
     npair = stock._cderi[0].shape[1]
     twin = copy.copy(stock)
     twin.reset()
@@ -156,7 +175,7 @@ def test_tiered_cderi_matches_stock_build(diamond, tmp_path):
     assert (store.ndev, store.nhost) == (40, 70) and store.nfile == naux - 110
     np.testing.assert_array_equal(twin._cderi_idx[0].get(), stock._cderi_idx[0].get())
     full = store[0:naux].get()
-    np.testing.assert_allclose(full, stock._cderi[0], rtol=0.0, atol=1e-12)
+    _assert_same_fit(full, stock._cderi[0])
     # slices inside one tier and across the device/host and host/file boundaries
     for q0, q1 in ((3, 17), (30, 50), (100, 120), (35, naux - 2), (115, naux)):
         np.testing.assert_array_equal(store[q0:q1].get(), full[q0:q1])
@@ -170,11 +189,11 @@ def test_tiered_cderi_release_device(diamond, tmp_path):
     stock, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
     store = twin._cderi[0]
     naux = store.shape[0]
+    full = store[0:naux].get()
     store.release_device()
     assert store.dev is None
-    # the host and file rows stay readable, the device rows raise
-    np.testing.assert_allclose(store[40:naux].get(), stock._cderi[0][40:naux], rtol=0.0,
-                               atol=1e-12)
+    # the host and file rows stay readable and unchanged, the device rows raise
+    np.testing.assert_array_equal(store[40:naux].get(), full[40:naux])
     for q0, q1 in ((3, 17), (35, 50)):
         with pytest.raises(RuntimeError, match='released'):
             store[q0:q1]
@@ -206,6 +225,33 @@ def test_cderi_pair_factors_layout(diamond, tmp_path):
     for key in ref:
         assert F[key].flags.c_contiguous and F[key].shape == ref[key].shape
         np.testing.assert_allclose(F[key].get(), ref[key].get(), rtol=0.0, atol=1e-14)
+
+
+@pytest.mark.parametrize("sym", ["singlet", "triplet", "general"])
+def test_cderi_pair_exchange_matches_get_jk(diamond, tmp_path, sym):
+    import cupy as cp
+    from lib_pprpa.gpu_gdf import cderi_pair_exchange
+
+    stock, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    orbp = diamond.mo_coeff[:, 4:26]
+    n = orbp.shape[1]
+    M = np.random.default_rng(11).standard_normal((n, n))
+    if sym == "singlet":
+        M = M + M.T
+    elif sym == "triplet":
+        M = M - M.T
+    # gpu4pyscf's K of the symmetric (hermi=1) and antisymmetric (hermi=2) parts
+    ref = 0.0
+    for part, hermi in (((M + M.T) / 2, 1), ((M - M.T) / 2, 2)):
+        if np.abs(part).max() > 0:
+            dm = cp.asarray(orbp @ part @ orbp.T)
+            ref = ref + stock.get_jk(dm, hermi=hermi, with_j=False, exxdiv=None)[1].get()
+    ref = ref @ orbp
+    tol = 1e-10 * np.abs(ref).max()
+    # 200 kB: blocks of a few functions across the device/host/file tiers
+    for df, max_memory in ((stock, None), (twin, None), (twin, 200_000)):
+        got = cderi_pair_exchange(df, orbp, M, max_memory=max_memory).get()
+        np.testing.assert_allclose(got, ref, rtol=0.0, atol=tol)
 
 
 def test_operator_from_cderi_factors_roots(diamond, tmp_path):
@@ -253,10 +299,9 @@ def test_make_pprpa_gdf_operator_route(diamond, tmp_path):
 
 def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     from pyscf import lib
-    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
     from lib_pprpa.gpu_gdf import build_tiered_gdf
 
-    stock = make_gpu_gdf_mf(diamond).with_df
+    stock = _stock_gdf(diamond)
     naux = stock._cderi[0].shape[0]
     twin = copy.copy(stock)
     used = lib.current_memory()[0]
@@ -265,8 +310,74 @@ def test_tiered_host_share_follows_max_memory(diamond, tmp_path):
     build_tiered_gdf(twin, device_bytes=0, max_memory=used / 2, scratch_dir=str(tmp_path))
     store = twin._cderi[0]
     assert (store.ndev, store.nhost, store.nfile) == (0, 0, naux)
-    np.testing.assert_allclose(store[0:naux].get(), stock._cderi[0], rtol=0.0, atol=1e-12)
+    _assert_same_fit(store[0:naux].get(), stock._cderi[0])
     # plenty of room: all of it in host memory
     twin.reset()
     build_tiered_gdf(twin, max_memory=used + 1e6)
     assert (twin._cderi[0].nhost, twin._cderi[0].nfile) == (naux, 0)
+
+
+def test_make_gpu_gdf_mf_keeps_the_metric_factor(diamond):
+    """The gradient's GPU GDF holds gpu4pyscf's cderi, all of it in host memory as gpu4pyscf
+    keeps it, and the metric factor (naux_cart, naux) it was fitted with, in host memory (the
+    derivative tests check the fit with it)."""
+    from lib_pprpa.grad.pprpa_gamma_gdf_gpu import make_gpu_gdf_mf
+    from lib_pprpa.gpu_gdf import TieredCderi
+
+    gpu_df = make_gpu_gdf_mf(diamond).with_df
+    store = gpu_df._cderi[0]
+    stock = _stock_gdf(diamond)
+    naux = stock._cderi[0].shape[0]
+    assert isinstance(store, TieredCderi)
+    assert (store.ndev, store.nhost, store.nfile) == (0, naux, 0)
+    _assert_same_fit(store[0:naux].get(), stock._cderi[0])
+    assert type(store.aux_coeff) is np.ndarray
+    assert store.aux_coeff.shape[1] == naux and store.aux_coeff.shape[0] >= naux
+
+
+def _fit_inputs(diamond):
+    nao = diamond.cell.nao
+    rng = np.random.default_rng(3)
+    dm = rng.standard_normal((nao, nao))
+    a, b = rng.standard_normal((nao, 5)), rng.standard_normal((nao, 7))
+    return [dm + dm.T], [(a, b)]
+
+
+def test_cderi_fit_releases_the_pool_first(diamond, tmp_path, monkeypatch):
+    """The fit blocks are allocated after cupy's cached blocks are released: inside pooled()
+    large blocks go to cudaMalloc, which the pool's free blocks of earlier passes starved
+    (NV215, 147 GB device tier on a B200, out of memory in cderi_fit)."""
+    import cupy as cp
+    import lib_pprpa.gpu_gdf as mod
+    from lib_pprpa.gpu_mem import pooled
+
+    _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    dms, pairs = _fit_inputs(diamond)
+    ref_rho, ref_blocks = mod.cderi_fit(twin, dms, pairs)
+    pool = cp.get_default_memory_pool()
+    cached = []
+    real_free_bytes = mod.free_bytes
+
+    def free_bytes():
+        cached.append(pool.free_bytes())
+        return real_free_bytes()
+
+    monkeypatch.setattr(mod, 'free_bytes', free_bytes)
+    with pooled():
+        cp.empty(64 * 1024**2 // 8)     # back to the pool when dropped
+        assert pool.free_bytes() >= 64 * 1024**2
+        # max_memory given: the cderi blocks' plan does not release the pool
+        rho, blocks = mod.cderi_fit(twin, dms, pairs, max_memory=2 * 1024**3)
+    assert cached and cached[0] >= 64 * 1024**2
+    np.testing.assert_allclose(rho.get(), ref_rho.get(), rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(blocks[0].get(), ref_blocks[0].get(), rtol=0.0, atol=1e-13)
+
+
+def test_cderi_fit_without_room_raises(diamond, tmp_path, monkeypatch):
+    import lib_pprpa.gpu_gdf as mod
+
+    _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
+    dms, pairs = _fit_inputs(diamond)
+    monkeypatch.setattr(mod, 'free_bytes', lambda: 1)
+    with pytest.raises(MemoryError, match='fit blocks'):
+        mod.cderi_fit(twin, dms, pairs)

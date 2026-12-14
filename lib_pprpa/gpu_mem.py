@@ -42,6 +42,8 @@ EXCHANGE_FFT_BYTES = 64
 # splits is no longer reusable: an NV215 pairing pass then asked an 80 GB card for a
 # third 22 GB chunk.
 _POOL_BLOCK_MAX = 4 * 1024**3
+# cudaErrorMemoryAllocation (cupy keeps its runtime constants out of Python)
+_CUDA_ERROR_MEMORY_ALLOCATION = 2
 # this thread's pooled() scope
 _POOLED = threading.local()
 
@@ -59,7 +61,11 @@ def pooled():
     cudaFree, and cudaFree synchronises the device; loops that make such a block per
     iteration (numint grid blocks, batched FFT outputs) stall on it.  The pool keeps
     them for reuse within its limit (gpu4pyscf: 90% of the device), and its free
-    blocks are released on exit; larger blocks still go to cudaMalloc.  Nests;
+    blocks are released on exit; larger blocks still go to cudaMalloc.  When the device
+    has no room for one, the pool's free blocks are released and it is asked once more,
+    as the pool does for its own blocks: a pass whose blocks vary in size (the last of
+    each batch) leaves free blocks the next size cannot reuse, and an NV215 SR derivative
+    pass on an H100 cached 17 GB of them until its 5.2 GB block found no room.  Nests;
     ``gpu_multi`` workers inherit it.
     '''
     if is_pooled():
@@ -70,7 +76,14 @@ def pooled():
     def malloc(size):
         if size <= _POOL_BLOCK_MAX:
             return pool.malloc(size)
-        return cp.cuda.MemoryPointer(cp.cuda.Memory(size), 0)     # cudaMalloc, freed with it
+        try:
+            mem = cp.cuda.Memory(size)                               # cudaMalloc, freed with it
+        except cp.cuda.runtime.CUDARuntimeError as err:
+            if err.status != _CUDA_ERROR_MEMORY_ALLOCATION:
+                raise
+            pool.free_all_blocks()
+            mem = cp.cuda.Memory(size)
+        return cp.cuda.MemoryPointer(mem, 0)
 
     _POOLED.on = True
     try:

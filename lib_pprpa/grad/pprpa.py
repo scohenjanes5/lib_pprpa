@@ -184,7 +184,8 @@ def make_rdm1_relaxed_rhf_pprpa(
             ``accepts_ket`` attribute is called as ``vresp(dm, ket=orbI)`` and returns
             ``vresp(dm) @ orbI`` (nao, nocc_all): only those columns are ever used.  One with
             a true ``accepts_cross`` is told the CPHF density's form, ``vresp(dm, ket=orbI,
-            cross=c)`` with dm = c orbI^T + orbI c^T, device arrays.
+            cross=c)`` with dm = c orbI^T + orbI c^T; one with a true ``accepts_stack`` takes
+            a stack of dms (n, nao, nao) in one call.
         pair_get_k: optional callback ``pair_get_k(dms, hermi)`` for direct
             exchange contractions of the active pair density X + Y (a stack
             of one (nao, nao) matrix; one entry per matrix returned).  This
@@ -295,10 +296,13 @@ def make_rdm1_relaxed_rhf_pprpa(
         vresp = mf.gen_response(singlet=None, hermi=1)
     accepts_ket = getattr(vresp, 'accepts_ket', False)
     accepts_cross = getattr(vresp, 'accepts_cross', False)
+    accepts_stack = getattr(vresp, 'accepts_stack', False)
 
     def vresp_occ(dm):
-        # vresp(dm) @ orbI: every response below is read on the occupied columns only, and
-        # with a ket a hybrid's exchange is built on nocc_all orbitals instead of every MO
+        # vresp(dm) @ orbI: every response below is read on the occupied columns only.
+        # A stack of dms goes in one call to a response that takes stacks.
+        if dm.ndim == 3 and not accepts_stack:
+            return np.stack([vresp_occ(d) for d in dm])
         if accepts_ket:
             return np.asarray(vresp(dm, ket=orbI))
         return vresp(dm) @ orbI
@@ -312,10 +316,6 @@ def make_rdm1_relaxed_rhf_pprpa(
     den_u = block_diag(-occ_y_mat @ occ_y_mat.conj().T, vir_x_mat @ vir_x_mat.conj().T)
     den_u[~degenerate] = 0
     den_u_ao = reduce(np.dot, (orbp, den_u, orbp.T))
-    # only the occupied columns of veff_den_u are read
-    veff_den_u_I = mf.mo_coeff.T @ vresp_occ(den_u_ao) * 2
-    veff_den_u = np.zeros((veff_den_u_I.shape[0],) * 2, dtype=veff_den_u_I.dtype)
-    veff_den_u[:, slice_I] = veff_den_u_I
 
     start_clock('Calculate i_prime and i_prime_prime')
     # calculate I' first
@@ -329,7 +329,6 @@ def make_rdm1_relaxed_rhf_pprpa(
         i_prime[slice_p, slice_p] += contraction_2rdm_eri(
             occ_y_mat, vir_x_mat, xy_eri, nocc, nvir, nfrozen_occ, nfrozen_vir, 'p', 'p'
         )
-    i_prime[slice_a, slice_i] += veff_den_u[slice_a, slice_i]
     i_prime[slice_p, slice_p] += e_act[:, None] * den_u
 
     if nfrozen_vir > 0:
@@ -342,7 +341,6 @@ def make_rdm1_relaxed_rhf_pprpa(
             i_prime[slice_ap, slice_p] += contraction_2rdm_eri(
                 occ_y_mat, vir_x_mat, xy_eri, nocc, nvir, nfrozen_occ, nfrozen_vir, 'ap', 'p'
             )
-        i_prime[slice_ap, slice_i] += veff_den_u[slice_ap, slice_i]
     if nfrozen_occ > 0:
         # I' frozen occupied-active block
         if not use_pair_eri:
@@ -353,6 +351,37 @@ def make_rdm1_relaxed_rhf_pprpa(
             i_prime[slice_ip, slice_p] += contraction_2rdm_eri(
                 occ_y_mat, vir_x_mat, xy_eri, nocc, nvir, nfrozen_occ, nfrozen_vir, 'ip', 'p'
             )
+
+    # D' occupied-active occupied and virtual-active virtual blocks: I'' there is I', which the
+    # response of den_u below does not enter, so D''s response and den_u's take one call
+    d_prime = np.zeros_like(i_prime)
+    # D' all occupied-active occupied block
+    for i in choose_range('I', nfrozen_occ, nocc, nvir, nfrozen_vir):
+        for j in choose_range('i', nfrozen_occ, nocc, nvir, nfrozen_vir):
+            denorm = mo_ene_full[j] - mo_ene_full[i]
+            factor = 1.0 / denorm if abs(denorm) >= threshold else 0.0
+            d_prime[i, j] = factor * i_prime[i, j]
+
+    # D' all virtual-active virtual block
+    for a in choose_range('A', nfrozen_occ, nocc, nvir, nfrozen_vir):
+        for b in choose_range('a', nfrozen_occ, nocc, nvir, nfrozen_vir):
+            denorm = mo_ene_full[b] - mo_ene_full[a]
+            factor = 1.0 / denorm if abs(denorm) >= threshold else 0.0
+            d_prime[a, b] = factor * i_prime[a, b]
+
+    d_ao = reduce(np.dot, (orbI, d_prime[slice_I, slice_i], orbi.T))
+    d_ao += reduce(np.dot, (orbA, d_prime[slice_A, slice_a], orba.T))
+    d_ao += d_ao.T
+    veff_den_u_I, veff_d_ao = vresp_occ(np.stack([den_u_ao, d_ao]))
+    # only the occupied columns of veff_den_u are read
+    veff_den_u_I = mf.mo_coeff.T @ veff_den_u_I * 2
+    veff_den_u = np.zeros((veff_den_u_I.shape[0],) * 2, dtype=veff_den_u_I.dtype)
+    veff_den_u[:, slice_I] = veff_den_u_I
+
+    i_prime[slice_a, slice_i] += veff_den_u[slice_a, slice_i]
+    if nfrozen_vir > 0:
+        i_prime[slice_ap, slice_i] += veff_den_u[slice_ap, slice_i]
+    if nfrozen_occ > 0:
         # I' all virtual-frozen occupied block
         i_prime[slice_A, slice_ip] += veff_den_u[slice_A, slice_ip]
 
@@ -367,26 +396,8 @@ def make_rdm1_relaxed_rhf_pprpa(
     stop_clock('Calculate i_prime and i_prime_prime')
 
     start_clock('Calculate d_prime')
-    d_prime = np.zeros_like(i_prime_prime)
-    # D' all occupied-active occupied block
-    for i in choose_range('I', nfrozen_occ, nocc, nvir, nfrozen_vir):
-        for j in choose_range('i', nfrozen_occ, nocc, nvir, nfrozen_vir):
-            denorm = mo_ene_full[j] - mo_ene_full[i]
-            factor = 1.0 / denorm if abs(denorm) >= threshold else 0.0
-            d_prime[i, j] = factor * i_prime_prime[i, j]
-
-    # D' all virtual-active virtual block
-    for a in choose_range('A', nfrozen_occ, nocc, nvir, nfrozen_vir):
-        for b in choose_range('a', nfrozen_occ, nocc, nvir, nfrozen_vir):
-            denorm = mo_ene_full[b] - mo_ene_full[a]
-            factor = 1.0 / denorm if abs(denorm) >= threshold else 0.0
-            d_prime[a, b] = factor * i_prime_prime[a, b]
-
     x_int = i_prime_prime[slice_A, slice_I].copy()
-    d_ao = reduce(np.dot, (orbI, d_prime[slice_I, slice_i], orbi.T))
-    d_ao += reduce(np.dot, (orbA, d_prime[slice_A, slice_a], orba.T))
-    d_ao += d_ao.T
-    x_int += orbA.T @ vresp_occ(d_ao) * 2
+    x_int += orbA.T @ veff_d_ao * 2
 
     log = logger.new_logger(mf)
 
@@ -402,26 +413,41 @@ def make_rdm1_relaxed_rhf_pprpa(
         orbA_gpu = cupy.asarray(orbA)
         orbI_gpu = cupy.asarray(orbI)
     nresponse = [0]
+    # the last response: its x and the occupied-occupied block orbI^T V[x] (nocc_all, nocc_all)
+    last = {}
 
     def fvind(x):
         nresponse[0] += 1
         shape = (nvir + nfrozen_vir, nocc + nfrozen_occ)
+        last['x'] = np.array(x, copy=True).ravel()
         if use_device:
-            xd = cupy.asarray(x.reshape(shape)) * 2
-            cross = orbA_gpu @ xd
+            cross = orbA_gpu @ (cupy.asarray(x.reshape(shape)) * 2)
             dm = cross @ orbI_gpu.T
             if accepts_cross:
-                v = vresp(dm + dm.T, ket=orbI_gpu, cross=cross)
-                return cupy.asnumpy(orbA_gpu.T @ v).ravel()
-            if accepts_ket:
-                return cupy.asnumpy(orbA_gpu.T @ vresp(dm + dm.T, ket=orbI_gpu)).ravel()
-            v1ao = vresp(dm + dm.T)
-            return cupy.asnumpy(orbA_gpu.T @ v1ao @ orbI_gpu).ravel()
-        dm = reduce(np.dot, (orbA, x.reshape(shape) * 2, orbI.T))
-        if accepts_ket:
-            return (orbA.T @ vresp(dm + dm.T, ket=orbI)).ravel()
-        v1ao = vresp(dm + dm.T)
-        return reduce(np.dot, (orbA.T, v1ao, orbI)).ravel()
+                v1 = vresp(dm + dm.T, ket=orbI_gpu, cross=cross)
+            elif accepts_ket:
+                v1 = vresp(dm + dm.T, ket=orbI_gpu)
+            else:
+                v1 = vresp(dm + dm.T) @ orbI_gpu
+            last['II'] = cupy.asnumpy(orbI_gpu.T @ v1)
+            return cupy.asnumpy(orbA_gpu.T @ v1).ravel()
+        cross = orbA @ (x.reshape(shape) * 2)
+        dm = cross @ orbI.T
+        if accepts_cross:
+            v1 = vresp(dm + dm.T, ket=orbI, cross=cross)
+        elif accepts_ket:
+            v1 = vresp(dm + dm.T, ket=orbI)
+        else:
+            v1 = vresp(dm + dm.T) @ orbI
+        last['II'] = orbI.T @ v1
+        return (orbA.T @ v1).ravel()
+
+    def fvind_II(x):
+        '''orbI^T V[x] orbI of the CPHF density 2 (orbA x orbI^T + h.c.): scipy's GMRES checks
+        the residual of its solution with one more response, the last one taken.'''
+        if not np.array_equal(last.get('x'), np.asarray(x).ravel()):
+            fvind(x)
+        return last['II']
 
     # pyscf.scf.cphf.solve's equations (solve_nos1), solved here so that an initial guess
     # and a residual-based stop can be passed.
@@ -472,9 +498,9 @@ def make_rdm1_relaxed_rhf_pprpa(
 
     start_clock('Calculate I intermediates')
     i_int = -lib.einsum('qp,p->qp', d_prime, mo_ene_full)
-    # I all occupied-all occupied block
-    dp_ao = reduce(np.dot, (mf.mo_coeff, d_prime, mf.mo_coeff.T))
-    veff_dp_II = orbI.T @ vresp_occ(dp_ao + dp_ao.T)
+    # I all occupied-all occupied block: D' + D'^T is d_ao + the CPHF density of mo1, half of
+    # fvind's, so its response is d_ao's and half of the one at GMRES's solution
+    veff_dp_II = orbI.T @ veff_d_ao + 0.5 * fvind_II(mo1)
     i_int[slice_I, slice_I] -= 0.5 * veff_den_u[slice_I, slice_I]
     i_int[slice_I, slice_I] -= veff_dp_II
     # I active virtual-all occupied block

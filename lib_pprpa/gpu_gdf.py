@@ -10,7 +10,8 @@ vectors, and the metric is applied last.  Real orbitals, 3D cells, Gamma point o
 
 When a gpu4pyscf GDF object already holds that cderi (the GPU SCF built it),
 :func:`cderi_active_factors` transforms it instead of evaluating the integrals again, and
-:func:`cderi_pair_factors` builds the pair operator's packed factors from it on the device.
+:func:`cderi_pair_factors` builds the pair operator's packed factors from it on the device and
+:func:`cderi_pair_exchange` the exchange of a low-rank pair density times its orbitals.
 :func:`build_tiered_gdf` builds that cderi with its rows split between device memory, mapped
 host memory and a scratch file (:class:`TieredCderi`), for cells whose cderi does not fit the
 host; its builder is adapted from gpu4pyscf's ``rsdf_builder.compressed_cderi_j_only`` (commit
@@ -35,11 +36,11 @@ from gpu4pyscf.pbc.df.int3c2e import POOL_SIZE, SRInt3c2eOpt
 from gpu4pyscf.pbc.df.rsdf_builder import (_guess_omega, _precontract_j2c_aux_coeff,
                                            _weighted_coulG_kpts)
 
-from lib_pprpa.gpu_mem import empty_pinned, free_bytes, plan_budget
+from lib_pprpa.gpu_mem import empty_pinned, free_bytes, pack_offset, plan_budget
 from lib_pprpa.pprpa_eri_gpu import gdf_pair_factors
 
-__all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_pair_factors',
-           'gdf_active_factors', 'cderi_fit']
+__all__ = ['TieredCderi', 'build_tiered_gdf', 'cderi_active_factors', 'cderi_pair_exchange',
+           'cderi_pair_factors', 'gdf_active_factors', 'cderi_fit']
 
 # cudaMemcpyDefault: the direction follows from the (unified) addresses
 _MEMCPY_DEFAULT = 4
@@ -220,18 +221,52 @@ def cderi_pair_factors(gpu_df, mo_act, nocc, max_memory=None, verbose=None):
     naux = _cderi(gpu_df, 'cderi_pair_factors').shape[0]
     C = cp.asarray(mo_act, dtype=np.float64)
     n = C.shape[1]
-    F = None
+    nvir = n - nocc
+    # allocated before the blocks, whose plan takes the free memory
+    F = {key: cp.empty((npq, naux)) for key, npq in
+         (('vv', pack_offset(nvir)), ('oo', pack_offset(nocc)), ('ov', nocc * nvir))}
     # per function besides its cderi row and slab: its factor and the gathered pairs
     for p0, p1, blk in _cderi_blocks(gpu_df, 16 * n * n, max_memory,
                                      'GDF pair factors from cderi', log):
         part = gdf_pair_factors(_mo_transform(blk, C), nocc)
-        if F is None:
-            F = {key: cp.empty((Fk.shape[0], naux)) for key, Fk in part.items()}
         for key, Fk in part.items():
             F[key][:, p0:p1] = Fk
         part = None
     log.timer('GDF pair factors from cderi', *t0)
     return F
+
+
+def cderi_pair_exchange(gpu_df, orbp, M, max_memory=None, verbose=None):
+    '''K[D] orbp for the pair density D = orbp M orbp^T of rank <= n, with ``orbp`` (nao, n) and
+    any ``M`` (n, n), from the cderi of a built gpu4pyscf Gamma-point GDF object: its ``get_jk``
+    exchange K[D] = sum_P L_P D L_P (exxdiv=None, any hermi) times orbp, with no (nao, nao) K.
+
+    One pass over the cderi rows: per function A_P = L_P orbp (nao, n), B_P = orbp^T A_P and
+    K[D] orbp = sum_P A_P (M B_P).
+
+    Kwargs:
+        max_memory : device bytes the blocks may fill (default: the free device memory).
+    Returns:
+        A CuPy array (nao, n).
+    '''
+    log = logger.new_logger(gpu_df.cell, verbose)
+    t0 = log.init_timer()
+    nao = gpu_df.cell.nao
+    C = cp.asarray(orbp, dtype=np.float64)
+    M = cp.asarray(M, dtype=np.float64)
+    n = C.shape[1]
+    if C.shape != (nao, n) or M.shape != (n, n):
+        raise ValueError(f'orbp ({nao}, n) and M (n, n), got {C.shape} and {M.shape}')
+    out = cp.zeros((nao, n))
+    # per function besides its cderi row and slab: A_P, A_P M B_P, B_P and M B_P
+    for p0, p1, blk in _cderi_blocks(gpu_df, 8 * (2 * nao * n + 2 * n * n), max_memory,
+                                     'GDF pair exchange from cderi', log):
+        nb = p1 - p0
+        A = (blk.reshape(nb * nao, nao) @ C).reshape(nb, nao, n)
+        out += cp.matmul(A, cp.matmul(M, cp.matmul(C.T, A))).sum(axis=0)
+        A = None
+    log.timer('GDF pair exchange from cderi', *t0)
+    return out
 
 
 
@@ -261,6 +296,14 @@ def cderi_fit(gpu_df, dms, pairs, max_memory=None, verbose=None, out=None):
     rho = cp.zeros((nj, naux))
     shapes = [(nao if a is None else a.shape[1], b.shape[1]) for a, b in pairs]
     if out is None:
+        # The fit blocks are allocated before the cderi blocks' plan, after releasing what cupy
+        # caches: inside pooled() blocks this size go to cudaMalloc, which the pool's free blocks
+        # from earlier passes would starve (NV215, 147 GB device tier on a B200).
+        nbytes = 8 * naux * sum(ra * rb for ra, rb in shapes)
+        budget = plan_budget(free_bytes())
+        if nbytes > budget:
+            raise MemoryError(f'GDF fit from cderi: {nbytes * 1e-9:.1f} GB of fit blocks, '
+                              f'{budget * 1e-9:.1f} GB free')
         blocks = [cp.empty((naux,) + s) for s in shapes]
     else:
         if any(o.shape[0] < naux or o.shape[1:] != s for o, s in zip(out, shapes)):
@@ -287,12 +330,19 @@ class TieredCderi:
     memory pressure, so spare host memory speeds its reads up.  ``store[p0:p1]`` returns those rows as a CuPy array on the current
     device, which is all gpu4pyscf's GDF readers ask of ``with_df._cderi[0]``
     (``loop_gamma_point``, ``loop``, ``get_naoaux``).
+
+    ``aux_coeff`` is the metric factor C (naux_cart, naux) the rows L = C^T (raw|pq) were fitted
+    with, in host memory, which :func:`build_tiered_gdf` sets.  gpu4pyscf's own build keeps no
+    C, and a recomputed one differs: its eigenvectors' signs and their rotations in degenerate
+    subspaces follow the roundoff of j2c, whose Fourier blocks gpu4pyscf sizes from the free
+    device memory.
     '''
 
     def __init__(self, naux, npair, ndev, nhost, scratch_dir=None):
         if ndev + nhost > naux:
             raise ValueError('more device and host rows than auxiliary functions')
         self.shape = (naux, npair)
+        self.aux_coeff = None
         self.dtype = np.dtype(np.float64)
         self.ndim = 2
         self.ndev, self.nhost, self.nfile = ndev, nhost, naux - ndev - nhost
@@ -390,9 +440,12 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
     current device, the next rows in mapped host memory as far as ``max_memory`` (MB, default
     ``gpu_df.max_memory``) allows beside what the process already holds and a reserve
     (``_HOST_RESERVE``) for the rest of the run, the remaining rows in a file under ``scratch_dir``
-    (default ``lib.param.TMPDIR``).  ``host_bytes`` sets the host share directly instead.  The
-    integrals, their order and the attributes set on ``gpu_df`` are those of gpu4pyscf's build.
-    3D cells, Gamma point, no range separation.
+    (default ``lib.param.TMPDIR``).  ``host_bytes`` sets the host share directly instead
+    (``np.inf``: every row past the device in host memory, as gpu4pyscf's build keeps them).  The
+    integrals, their order and the attributes set on ``gpu_df`` are those of gpu4pyscf's build;
+    the store also keeps the metric factor the rows were fitted with, which the GDF gradient's
+    fit from the cderi needs (``TieredCderi.aux_coeff``).  3D cells, Gamma point, no range
+    separation.
     '''
     cell = gpu_df.cell
     log = logger.new_logger(cell, verbose)
@@ -418,8 +471,9 @@ def build_tiered_gdf(gpu_df, device_bytes=0, max_memory=None, scratch_dir=None, 
     if host_bytes is None:
         max_memory = gpu_df.max_memory if max_memory is None else max_memory
         host_bytes = max(0, (max_memory * (1 - _HOST_RESERVE) - lib.current_memory()[0]) * 1e6)
-    nhost = min(naux - ndev, int(host_bytes) // row_bytes)
+    nhost = naux - ndev if np.isinf(host_bytes) else min(naux - ndev, int(host_bytes) // row_bytes)
     store = TieredCderi(naux, npair, ndev, nhost, scratch_dir)
+    store.aux_coeff = aux_coeff.get()
     log.info('GDF cderi naux=%d nao_pairs=%d: %d rows on the device (%.1f GB), %d in host '
              'memory (%.1f GB), %d in a scratch file (%.1f GB)', naux, npair,
              ndev, ndev * row_bytes * 1e-9, nhost, nhost * row_bytes * 1e-9,

@@ -51,7 +51,7 @@ from gpu4pyscf.pbc.df.grad.rhf import _gen_metric_solver, _get_shl_pair_batch_si
 from gpu4pyscf.pbc.df.int2c2e import Int2c2eOpt, _estimate_sr_2c2e_rcut
 from gpu4pyscf.pbc.df.int3c2e import (MAX_IMGS_PER_TASK, POOL_SIZE, int3c2e_scheme,
                                       libpbc)
-from gpu4pyscf.pbc.df.rsdf_builder import LINEAR_DEP_THR, _precontract_j2c_aux_coeff
+from gpu4pyscf.pbc.df.rsdf_builder import LINEAR_DEP_THR
 from gpu4pyscf.pbc.grad.rhf import contract_h1e_dm
 from gpu4pyscf.pbc.grad.rks_stress import (
     _get_weighted_coulG_strain_derivatives as get_wcoulG)
@@ -59,10 +59,35 @@ from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.tools.pbc import madelung
 
-from lib_pprpa.gpu_gdf import cderi_fit
-from lib_pprpa.gpu_mem import free_bytes
+from lib_pprpa.gpu_gdf import TieredCderi, cderi_fit
+from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['ejk_derivatives']
+
+
+def _cderi_metric_factor(with_df):
+    '''The metric factor C (naux_cart, naux) of with_df's cderi L = C^T (raw|pq), the one its
+    rows were fitted with, which a :class:`TieredCderi` from ``build_tiered_gdf`` keeps.  It is
+    not recomputed: C holds j2c's eigenvectors, whose signs and rotations within degenerate
+    subspaces follow j2c's roundoff, and gpu4pyscf sizes j2c's Fourier blocks from the free
+    device memory (NV215: forces 10^4 times too large once the pool held other blocks).'''
+    store = with_df._cderi[0]
+    coeff = getattr(store, 'aux_coeff', None) if isinstance(store, TieredCderi) else None
+    if coeff is None:
+        raise ValueError("with_df's cderi keeps no metric factor: build it with "
+                         "lib_pprpa.gpu_gdf.build_tiered_gdf, not gpu4pyscf's GDF.build")
+    return coeff
+
+
+def _aux_batch_size(auxcell, row_bytes, budget):
+    '''Auxiliary functions per batch of an int3c2e pass, rows of ``row_bytes`` within
+    ``budget`` bytes: at least the Cartesian functions of one shell of the highest l, the
+    smallest batch ``_split_l_ctr_pattern`` makes (it never splits a shell), and below
+    gpu4pyscf's task pool.'''
+    lmax = int(auxcell.uniq_l_ctr[:, 0].max())
+    nf_max = (lmax + 1) * (lmax + 2) // 2
+    naux = int(auxcell.ao_loc[-1])
+    return max(nf_max, min(naux, POOL_SIZE - 1, int(budget // row_bytes)))
 
 
 def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None,
@@ -77,11 +102,12 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     cross_terms : iterable of (dm, dm2, k_factor, exxdiv, weight), the derivative of
         weight * (-k_factor/2) Tr[dm K(dm2)], the cross part of the exchange term of dm + dm2;
         dm and dm2 real symmetric, dm low rank (it is factorised).
-    with_df : a built gpu4pyscf GDF object of the same cell, auxiliary basis and metric
-        threshold whose cderi L = C^T (raw|pq) is stored.  The fit of the densities, metric
-        applied, is then read from it (C L.dm, C a^T L b, :func:`lib_pprpa.gpu_gdf.cderi_fit`)
-        instead of evaluated with the 0th-order integrals; C is the eigendecomposed metric
-        factor gpu4pyscf's cderi carries, the one the metric below is built from.
+    with_df : a gpu4pyscf GDF object of the same cell, auxiliary basis and metric threshold
+        whose cderi L = C^T (raw|pq) ``lib_pprpa.gpu_gdf.build_tiered_gdf`` built.  The fit of
+        the densities, metric applied, is then read from it (C L.dm, C a^T L b,
+        :func:`lib_pprpa.gpu_gdf.cderi_fit`) instead of evaluated with the 0th-order integrals;
+        C is the eigendecomposed metric factor the cderi was fitted with, which its store keeps
+        (``_cderi_metric_factor``).
     release_cderi : free the device rows of with_df's :class:`lib_pprpa.gpu_gdf.TieredCderi`
         once the fit is read (``release_device``), for the Fourier blocks that follow.
     '''
@@ -146,14 +172,8 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     aux_loc = auxcell.ao_loc
     naux = int(aux_loc[-1])
 
-    mem_free = free_bytes()
-    mem_avail = mem_free - naux*(nocc2 + nao_orig*nxr)*8 - nao**2*8*(nj+1)
-    batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
-    assert batch_size < POOL_SIZE
-    blksize = max(1, min(naux, int(mem_avail*.4/((nao**2 + nao*rxmax)*2*8))//8*8))
-    log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d, '
-               '%d Coulomb, %d exchange and %d exchange cross terms', mem_free*1e-9, nao_pair,
-               naux, batch_size, blksize, nj, len(kterms), len(xterms))
+    log.debug1('nao_pair=%d naux=%d, %d Coulomb, %d exchange and %d exchange cross terms',
+               nao_pair, naux, nj, len(kterms), len(xterms))
 
     jdms = cp.stack([dm.ravel() for dm, _ in jterms]) if nj else None
     precision = auxcell.precision * 1e-6
@@ -212,6 +232,12 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
 
     if with_df is None:
         # 0th-order integrals: the SR 3c2e fit, j2c and the LR fit, then the metric
+        mem_free = free_bytes()
+        mem_avail = mem_free - naux*(nocc2 + nao_orig*nxr)*8 - nao**2*8*(nj+1)
+        batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
+        blksize = max(1, min(naux, int(mem_avail*.4/((nao**2 + nao*rxmax)*2*8))//8*8))
+        log.debug1('%.3f GB free memory: SR 3c2e fit batch_size=%d blksize=%d',
+                   mem_free*1e-9, batch_size, blksize)
         eval_j3c, _, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
             aux_batch_size=batch_size, cart=True)
         # SR 3c2e: (P|dm) of the Coulomb terms and (P|l_i r_j) of the exchange terms
@@ -273,9 +299,9 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
         auxvec = rho.dot(metric.T)          # fitted Coulomb densities, (nj, naux)
         metric = rho = j3c_oo = None
     else:
-        # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.)
-        aux_coeff = cp.asarray(_precontract_j2c_aux_coeff(
-            auxcell, None, 0, int3c2e_opt.omega, linear_dep_threshold)[0][0])
+        # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.), with
+        # the C the rows were fitted with
+        aux_coeff = _cderi_metric_factor(with_df)
         if aux_coeff.shape[0] != naux:
             raise ValueError("with_df's auxiliary basis is not the integrals' one")
         # the blocks hold naux rows, so C applies in place to the fit's leading rows; a cross
@@ -288,6 +314,7 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
             with_df._cderi[0].release_device()
         if rho_df.shape[1] != aux_coeff.shape[1]:
             raise ValueError('with_df: its cderi was fitted with another metric truncation')
+        aux_coeff = cp.asarray(aux_coeff)
         auxvec = rho_df.dot(aux_coeff.T)
         rho_df = None
         nfit = aux_coeff.shape[1]
@@ -411,6 +438,23 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     lmax = cell.uniq_l_ctr[:,0].max()
     laux = auxcell.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
+    workers = gpu_specs['multiProcessorCount']
+    pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
+    head = pool[-1:]
+    task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
+    # planned here, from the memory free now: the cderi's device rows released after the fit
+    # and the LR pass's blocks gone (pooled() caches them until free_bytes releases them).
+    # Per auxiliary function: a row of the compressed weight (the batch), and per block the
+    # weight w, one temporary as large (the contraction into w, w + w^T), the exchange
+    # half-transform (a cross term's: its fit back in the sorted AO order) and the compressed
+    # slice cp.take writes.
+    mem_free = free_bytes()
+    mem_avail = plan_budget(mem_free)
+    batch_size = _aux_batch_size(auxcell, nao_pair*8, mem_avail*.5)
+    blksize = max(1, min(naux, int(mem_avail*.4/((2*nao**2 + nao*max(noccmax, rxmax)
+                                                  + nao_pair)*8)) // 8*8))
+    log.debug1('%.3f GB free memory: SR int3c2e derivative batch_size=%d blksize=%d',
+               mem_free*1e-9, batch_size, blksize)
     l_ctr_aux_offsets = np.append(0, np.cumsum(auxcell.l_ctr_counts))
     l_ctr_aux_offsets, uniq_l_ctr_aux = _split_l_ctr_pattern(
         l_ctr_aux_offsets, auxcell.uniq_l_ctr, batch_size)
@@ -429,10 +473,6 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     ejk_sr = cp.zeros((cell.natm, 3))
     ejk_aux_sr = cp.zeros((cell.natm, 3))
     sigma_sr = cp.zeros((3, 3))
-    workers = gpu_specs['multiProcessorCount']
-    pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
-    head = pool[-1:]
-    task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))
     for kbatch in range(len(uniq_l_ctr_aux)):
