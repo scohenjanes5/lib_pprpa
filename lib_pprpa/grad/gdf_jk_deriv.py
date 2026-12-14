@@ -1,37 +1,13 @@
 """Gamma-point GDF derivatives of several Coulomb/exchange energies in one integral pass.
 
-Adapted from ``gpu4pyscf.pbc.df.grad.rhf`` (commit d65bd284) under the Apache License 2.0;
-Copyright 2025-2026 The PySCF Developers.
+Adapted from ``gpu4pyscf.pbc.df.grad.rhf._get_ejk_derivatives`` (commit d65bd284) under the
+Apache License 2.0; Copyright 2025-2026 The PySCF Developers.  Every term enters through the
+same intermediates (the 2c2e weight, the long-range per-G weights and the short-range (AO pair,
+aux) weight), so their sum is differentiated with one pass of each integral.  Differences:
 
-``ejk_derivatives`` below is a multi-density counterpart of gpu4pyscf's
-``_get_ejk_derivatives`` (and of ``_get_ej_derivatives`` for its Coulomb-only terms).  The
-pp-RPA GDF gradient needs ``J(D+P) - J(P)`` of the reference Coulomb energy, ``K(D+P) - K(P)``
-of its hybrid exchange and the exchange energy of the pair density, and upstream evaluates each
-of them with
-every integral anew: the 3c2e integrals that fit the density, the 2c2e metric and its
-derivative, the long-range Fourier terms and the short-range 3c2e derivative integrals.  On the
-63-atom NV cell (gth-dzvp, naux 5292, B200) those are three calls of 48, 48 and 66 s.
-
-Every term enters through the same four linear intermediates: the auxiliary weight ``dm_aux``
-of the 2c2e derivative, the per-G auxiliary and AO-pair weights of the long-range response,
-and the (AO pair, aux) weight that ``PBCsr_ejk_int3c2e_deriv`` contracts with the short-range
-derivative integrals (its general mode, the one upstream uses for exchange).  Summing the
-terms' contributions to these intermediates differentiates the whole sum with one pass of each
-integral.
-
-Differences from upstream ``_get_ejk_derivatives``
---------------------------------------------------
-* A list of terms ``(dm, hermi, j_factor, k_factor, exxdiv, weight)`` instead of one density.
-  A Coulomb term is fitted directly, ``metric @ (P|dm)``, instead of through the trace of its
-  exchange factors, so Coulomb-only densities need no factorisation.
-* Exchange cross terms ``(dm, dm2, k_factor, exxdiv, weight)``, the part
-  ``-k/2 Tr[dm K(dm2)]`` of the exchange of ``dm + dm2``: ``K(D+P) - K(P) = K(D) + cross(D, P)``.
-  With ``dm = R w R^T`` low rank, every piece is linear in the fit ``(P|p R_i)``, naux nao r
-  numbers, where the exchange of the full-rank ``D + P`` needs (naux, nao, nao) blocks.
-* The short-range weight is symmetrised once for all terms, ``W + W^T``.  Upstream doubles a
-  symmetric (``hermi=1``) weight and symmetrises an antisymmetric (``hermi=2``) one; for a
-  symmetric weight the two are the same.
-* Gamma point and real densities only (the GDF pp-RPA gradient's scope).
+* a list of terms (dm, hermi, j_factor, k_factor, exxdiv, weight); Coulomb terms fitted directly;
+* exchange cross terms -k/2 Tr[dm K(dm2)] with dm low rank, so K(D+P) - K(P) = K(D) + cross;
+* the short-range weight symmetrised once for all terms; Gamma point, real densities only.
 """
 
 import ctypes
@@ -59,24 +35,10 @@ from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.tools.pbc import madelung
 
-from lib_pprpa.gpu_gdf import TieredCderi, cderi_fit
+from lib_pprpa.gpu_gdf import cderi_fit, cderi_metric_factor
 from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['ejk_derivatives']
-
-
-def _cderi_metric_factor(with_df):
-    '''The metric factor C (naux_cart, naux) of with_df's cderi L = C^T (raw|pq), the one its
-    rows were fitted with, which a :class:`TieredCderi` from ``build_tiered_gdf`` keeps.  It is
-    not recomputed: C holds j2c's eigenvectors, whose signs and rotations within degenerate
-    subspaces follow j2c's roundoff, and gpu4pyscf sizes j2c's Fourier blocks from the free
-    device memory (NV215: forces 10^4 times too large once the pool held other blocks).'''
-    store = with_df._cderi[0]
-    coeff = getattr(store, 'aux_coeff', None) if isinstance(store, TieredCderi) else None
-    if coeff is None:
-        raise ValueError("with_df's cderi keeps no metric factor: build it with "
-                         "lib_pprpa.gpu_gdf.build_tiered_gdf, not gpu4pyscf's GDF.build")
-    return coeff
 
 
 def _aux_batch_size(auxcell, row_bytes, budget):
@@ -90,12 +52,12 @@ def _aux_batch_size(auxcell, row_bytes, budget):
     return max(nf_max, min(naux, POOL_SIZE - 1, int(budget // row_bytes)))
 
 
-def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None,
+def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), verbose=None,
                     linear_dep_threshold=LINEAR_DEP_THR, with_df=None, release_cderi=False):
     '''Nuclear (natm, 3) and strain (3, 3) derivatives of
     sum_t weight_t * (j_factor_t E_J[dm_t] - k_factor_t/2 E_K[dm_t]) per cell, each term as
     gpu4pyscf's ``pbc.df.grad.rhf._get_ejk_derivatives(int3c2e_opt, dm, hermi, j_factor,
-    k_factor, exxdiv, omega)``.
+    k_factor, exxdiv, omega=0)``.
 
     terms : iterable of (dm, hermi, j_factor, k_factor, exxdiv, weight); dm a real (nao, nao)
         density, symmetric for hermi=1, antisymmetric for hermi=2 (no Coulomb energy).
@@ -107,7 +69,7 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
         the densities, metric applied, is then read from it (C L.dm, C a^T L b,
         :func:`lib_pprpa.gpu_gdf.cderi_fit`) instead of evaluated with the 0th-order integrals;
         C is the eigendecomposed metric factor the cderi was fitted with, which its store keeps
-        (``_cderi_metric_factor``).
+        (:func:`lib_pprpa.gpu_gdf.cderi_metric_factor`).
     release_cderi : free the device rows of with_df's :class:`lib_pprpa.gpu_gdf.TieredCderi`
         once the fit is read (``release_device``), for the Fourier blocks that follow.
     '''
@@ -185,22 +147,9 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
     eval_ft = ft_opt.ft_evaluator(
         compressing=False, cart=True, original_ao_order=False)[0]
-    if omega is None:
-        omega = 0
-    else:
-        omega = abs(omega)
-    if omega < int3c2e_opt.omega:
-        mesh = int3c2e_opt.mesh
-    else:
-        assert cell.dimension == 3
-        mesh = [1] * 3
-    Gv, _, kws = get_Gv_weights(cell, mesh)
+    Gv, _, kws = get_Gv_weights(cell, int3c2e_opt.mesh)
     ngrids = len(Gv)
     wcoulG_LR0, wcoulG_LR1 = get_wcoulG(cell, Gv, int3c2e_opt.omega)
-    if omega != 0:
-        wcoulG_0, wcoulG_1 = get_wcoulG(cell, Gv, omega)
-        wcoulG_LR0 -= wcoulG_0
-        wcoulG_LR1 -= wcoulG_1
     wcoulG_SR_at_G0 = np.pi / int3c2e_opt.omega**2 * kws
     wcoulG_LR0[0] -= wcoulG_SR_at_G0
     wcoulG_LR1[:,:,0] += wcoulG_SR_at_G0 * cp.eye(3)
@@ -283,7 +232,6 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
                 contract('rG,piG->rpi', auxGw, lam_r(pqG, rf_s), beta=1, out=q)
         pqG = auxG = auxGw = rhoG = None
 
-
         ################################
         # (d/dX P|Q) contributions
         j2c = auxcell.apply_CT_mat_C(j2c)
@@ -301,7 +249,7 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     else:
         # the fit from the stored cderi L = C^T (raw|pq): (raw|.) metric-applied = C L.(.), with
         # the C the rows were fitted with
-        aux_coeff = _cderi_metric_factor(with_df)
+        aux_coeff = cderi_metric_factor(with_df)
         if aux_coeff.shape[0] != naux:
             raise ValueError("with_df's auxiliary basis is not the integrals' one")
         # the blocks hold naux rows, so C applies in place to the fit's leading rows; a cross
@@ -534,13 +482,12 @@ def ejk_derivatives(int3c2e_opt, terms, cross_terms=(), omega=None, verbose=None
     # a cross term's density D S D' + D' S D is the D/D' part of (D + D') S (D + D')
     ewald = ([(wk, dm, None) for _, _, wk, dm, exxdiv in kterms if exxdiv == 'ewald']
              + [(wk, dm, dm2) for *_, wk, dm, dm2, exxdiv in xterms if exxdiv == 'ewald'])
-    if ewald and (cell.dimension == 3 or
-                  (cell.dimension == 2 and cell.low_dim_ft_type != 'inf_vacuum')):
+    if ewald and cell.dimension == 3:
         s0 = int1e.int1e_ovlp(cell)
         s1 = int1e.int1e_ipovlp(cell)
         kpts = np.zeros((1, 3))
-        weighted_coulG_at_G0 = madelung(cell, kpts, omega=-omega)
-        exx_0, exx_1 = aft_jk._exxdiv_ewald_strain_deriv(cell.cell, kpts, -omega)
+        weighted_coulG_at_G0 = madelung(cell, kpts, omega=0)
+        exx_0, exx_1 = aft_jk._exxdiv_ewald_strain_deriv(cell.cell, kpts, 0)
         for wk, dm, dm2 in ewald:
             k_dm = contract('pq,qr->pr', dm, s0)
             if dm2 is None:

@@ -113,7 +113,7 @@ def test_fit_from_cderi_matches_integrals(engine, hybrid):
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, hybrid, None, 1.0), (p, 1, 1.0, hybrid, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(omega=0.0, linear_dep_threshold=engine.linear_dep_threshold)
+    kw = dict(linear_dep_threshold=engine.linear_dep_threshold)
     ref, ref_sigma = ejk_derivatives(engine.opt, terms, **kw)
     de, sigma = ejk_derivatives(engine.opt, terms, with_df=engine.gpu_mf.with_df, **kw)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-9 * max(1.0, abs(ref).max()))
@@ -131,7 +131,7 @@ def test_cross_term_matches_full_rank_difference(request, which, cderi, exxdiv):
     t, p = _densities(eng.gpu_mf.cell.nao)[:2]
     d = t - p
     k = 0.25
-    kw = dict(omega=0.0, linear_dep_threshold=eng.linear_dep_threshold,
+    kw = dict(linear_dep_threshold=eng.linear_dep_threshold,
               with_df=eng.gpu_mf.with_df if cderi else None)
     ref, ref_sigma = ejk_derivatives(
         eng.opt, [(t, 1, 1.0, k, exxdiv, 1.0), (p, 1, 1.0, k, exxdiv, -1.0)], **kw)
@@ -177,7 +177,7 @@ def test_fit_from_cderi_uses_its_stored_metric_factor(engine):
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, 0.25, None, 1.0), (p, 1, 1.0, 0.25, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(omega=0.0, linear_dep_threshold=engine.linear_dep_threshold)
+    kw = dict(linear_dep_threshold=engine.linear_dep_threshold)
     ref = ejk_derivatives(engine.opt, terms, **kw)[0]
 
     with_df = engine.gpu_mf.with_df
@@ -207,7 +207,7 @@ def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
     t, p, xa, xs = _densities(engine.gpu_mf.cell.nao)
     terms = [(t, 1, 1.0, 0.0, None, 1.0), (p, 1, 1.0, 0.0, None, -1.0),
              (xa, 2, 0.0, 2.0, None, 1.0), (xs, 1, 0.0, 2.0, None, -1.0)]
-    kw = dict(omega=0.0, linear_dep_threshold=engine.linear_dep_threshold,
+    kw = dict(linear_dep_threshold=engine.linear_dep_threshold,
               with_df=engine.gpu_mf.with_df)
     ref, ref_sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
 
@@ -227,7 +227,8 @@ def test_sr_pass_planned_after_the_fit(engine, monkeypatch):
     monkeypatch.setattr(mod, 'cderi_fit', cderi_fit)
     de, sigma = mod.ejk_derivatives(engine.opt, terms, **kw)
     np.testing.assert_allclose(de, ref, rtol=0, atol=1e-12 * max(1.0, abs(ref).max()))
-    np.testing.assert_allclose(sigma, ref_sigma, rtol=0, atol=1e-12 * max(1.0, abs(ref_sigma).max()))
+    np.testing.assert_allclose(sigma, ref_sigma, rtol=0,
+                               atol=1e-12 * max(1.0, abs(ref_sigma).max()))
 
 
 @pytest.mark.parametrize("budget_rows", [0, 1, 7, 10**9])

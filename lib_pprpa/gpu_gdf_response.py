@@ -1,23 +1,20 @@
 '''(J - hyb K/2)[D] of a Gamma GDF mean field's responses from one pass over its cderi, the ``jk``
 hook of ``gpu_response.fused_response``.
 
-gpu4pyscf's GDF ``get_jk`` reads the compressed cderi L[P, pq] (``with_df._cderi[0]``, host rows
-or a ``gpu_gdf.TieredCderi``) per density, and unpacked once more for K.  Here one pass serves a
-stack: J[D] = sum_P L_P Tr[L_P D] on the packed rows, the hybrid K from each block unpacked, on
-the ket as K[D] ket = sum_P L_P D L_P ket, for the CPHF form D = c ket^T + ket c^T as
-sum_P L_P (c ket^T L_P ket + ket c^T L_P ket); exxdiv='ewald' adds m S D S as ``get_k``.  Without
-exact exchange the CPHF J needs L_P ket only (Tr[L_P D] = 2 <L_P ket, c>): the first call with a
-ket keeps it on the device for the rows past the cderi's device rows, as many as fit, and the
-CPHF calls read only the other rows.  3D Gamma point, global hybrids, real symmetric D.
+One pass over the compressed cderi L[P, pq] serves a stack of densities: J[D] = sum_P L_P
+Tr[L_P D] on the packed rows and the hybrid K from each block unpacked, on the ket as
+K[D] ket = sum_P L_P D L_P ket; exxdiv='ewald' adds m S D S as ``get_k``.  Without exact
+exchange the CPHF J needs L_P ket only (Tr[L_P D] = 2 <L_P ket, c> for D = c ket^T + ket c^T),
+kept on the device for the rows past the cderi's device rows.  3D Gamma point, global hybrids,
+real symmetric D.
 '''
 
 import numpy as np
 import cupy as cp
-from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import tools
 
-from lib_pprpa.gpu_gdf import TieredCderi
+from lib_pprpa.gpu_gdf import TieredCderi, cderi_blocks, gamma_cderi
 from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['gdf_jk']
@@ -37,11 +34,7 @@ def gdf_jk(kmf):
     cell = kmf.cell
     log = logger.new_logger(kmf)
     with_df = kmf.with_df
-    cderi = None if with_df._cderi is None else with_df._cderi[0]
-    if cderi is None:
-        raise ValueError('kmf.with_df holds no cderi (with_df.build())')
-    if cell.dimension != 3 or not with_df.is_gamma_point:
-        raise NotImplementedError('gdf_jk supports 3D Gamma-point cells only')
+    cderi = gamma_cderi(with_df)
     nao = cell.nao
     naux, npair = cderi.shape
     rows, cols = cp.divmod(cp.asarray(with_df._cderi_idx[0], dtype=np.int64), nao)
@@ -73,25 +66,6 @@ def gdf_jk(kmf):
         kept.update(r0=naux - nkeep, ket=ket.copy(), lk=cp.empty((nkeep, nao, nocc)))
         log.info('GDF response: %d of %d cderi rows kept as L_P ket on the device (%.1f GB)',
                  nkeep, naux, nkeep * row * 1e-9)
-
-    def blocks(q0, q1, unpack):
-        '''(p0, p1, packed rows, unpacked slabs or None) over the cderi rows [q0, q1).'''
-        # a host block is read while the caller still holds the last one: two packed blocks
-        per_row = 8 * (2 * npair + 2 * nao * nao) if unpack else 16 * npair
-        nb = min(q1 - q0, plan_budget(free_bytes()) // per_row)
-        if q1 > q0 and nb < 1:
-            raise MemoryError('GDF response: no room for one cderi row')
-        log.debug1('GDF response: rows [%d, %d) in blocks of %d, unpacked %s', q0, q1, nb, unpack)
-        slab = cp.zeros((nb, nao, nao)) if unpack else None    # zero off the stored pairs
-        for p0, p1 in lib.prange(q0, q1, nb):
-            blk = cp.asarray(cderi[p0:p1])
-            if unpack:
-                s = slab[:p1 - p0]
-                s[:, rows, cols] = blk
-                s[:, cols, rows] = blk
-                yield p0, p1, blk, s
-            else:
-                yield p0, p1, blk, None
 
     def exchange_block(vk, s, dms, ket, cross):
         '''vk[t] += sum_P L_P dms[t] L_P (times ket) over the slabs s (nb, nao, nao).'''
@@ -129,7 +103,9 @@ def gdf_jk(kmf):
         if use_kept:
             segments = segments[:1]
         for q0, q1, unpack in segments:
-            for p0, p1, blk, s in blocks(q0, q1, unpack):
+            # per row besides its two packed rows and slab: the K product's slab
+            for p0, p1, blk, s in cderi_blocks(with_df, 8 * nao * nao if unpack else 0, q0, q1,
+                                               unpack=unpack, packed=True, verbose=log):
                 vj += (dm_pair @ blk.T) @ blk
                 if build and p0 >= r0:
                     cp.matmul(s, ket, out=kept['lk'][p0 - r0:p1 - r0])

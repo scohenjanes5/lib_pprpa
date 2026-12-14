@@ -184,7 +184,6 @@ def test_tiered_cderi_matches_stock_build(diamond, tmp_path):
                                _eri(cderi_active_factors(stock, mo)), rtol=0.0, atol=1e-12)
 
 
-
 def test_tiered_cderi_release_device(diamond, tmp_path):
     stock, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
     store = twin._cderi[0]
@@ -343,34 +342,29 @@ def _fit_inputs(diamond):
     return [dm + dm.T], [(a, b)]
 
 
-def test_cderi_fit_releases_the_pool_first(diamond, tmp_path, monkeypatch):
-    """The fit blocks are allocated after cupy's cached blocks are released: inside pooled()
-    large blocks go to cudaMalloc, which the pool's free blocks of earlier passes starved
-    (NV215, 147 GB device tier on a B200, out of memory in cderi_fit)."""
+def _fit_out(store, pairs, extra=0):
     import cupy as cp
-    import lib_pprpa.gpu_gdf as mod
-    from lib_pprpa.gpu_mem import pooled
+    return [cp.full((store.shape[0] + extra, a.shape[1], b.shape[1]), np.nan) for a, b in pairs]
+
+
+def test_cderi_fit_fills_leading_rows_of_out(diamond, tmp_path):
+    """The fit of a tiered cderi read in blocks of three rows fills the leading naux rows of
+    ``out`` with its fit read in one block."""
+    from lib_pprpa.gpu_gdf import cderi_fit
 
     _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
     dms, pairs = _fit_inputs(diamond)
-    ref_rho, ref_blocks = mod.cderi_fit(twin, dms, pairs)
-    pool = cp.get_default_memory_pool()
-    cached = []
-    real_free_bytes = mod.free_bytes
-
-    def free_bytes():
-        cached.append(pool.free_bytes())
-        return real_free_bytes()
-
-    monkeypatch.setattr(mod, 'free_bytes', free_bytes)
-    with pooled():
-        cp.empty(64 * 1024**2 // 8)     # back to the pool when dropped
-        assert pool.free_bytes() >= 64 * 1024**2
-        # max_memory given: the cderi blocks' plan does not release the pool
-        rho, blocks = mod.cderi_fit(twin, dms, pairs, max_memory=2 * 1024**3)
-    assert cached and cached[0] >= 64 * 1024**2
+    store = twin._cderi[0]
+    naux, npair = store.shape
+    nao = diamond.cell.nao
+    ref_rho, ref_blocks = cderi_fit(twin, dms, pairs, _fit_out(store, pairs))
+    out = _fit_out(store, pairs, extra=3)
+    row = 8 * (npair + nao * nao) + 8 * nao * max(b.shape[1] for _, b in pairs)
+    rho, blocks = cderi_fit(twin, dms, pairs, out, max_memory=3 * row)
+    assert blocks[0].data.ptr == out[0].data.ptr and blocks[0].shape[0] == naux
     np.testing.assert_allclose(rho.get(), ref_rho.get(), rtol=0.0, atol=1e-13)
     np.testing.assert_allclose(blocks[0].get(), ref_blocks[0].get(), rtol=0.0, atol=1e-13)
+    assert np.isnan(out[0][naux:].get()).all()
 
 
 def test_cderi_fit_without_room_raises(diamond, tmp_path, monkeypatch):
@@ -378,6 +372,7 @@ def test_cderi_fit_without_room_raises(diamond, tmp_path, monkeypatch):
 
     _, twin = _tiered_twin(diamond, tmp_path, ndev=40, nhost=70)
     dms, pairs = _fit_inputs(diamond)
+    out = _fit_out(twin._cderi[0], pairs)
     monkeypatch.setattr(mod, 'free_bytes', lambda: 1)
-    with pytest.raises(MemoryError, match='fit blocks'):
-        mod.cderi_fit(twin, dms, pairs)
+    with pytest.raises(MemoryError, match='no room'):
+        mod.cderi_fit(twin, dms, pairs, out)
