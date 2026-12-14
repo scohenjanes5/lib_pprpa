@@ -17,7 +17,6 @@ interrupted build resumes from the strips it had.
 """
 import glob
 import hashlib
-import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,7 +25,7 @@ import cupy as cp
 from cupy import cublas
 from pyscf.lib import logger
 
-from lib_pprpa.gpu_ao2mo import PAIR_BLK_CAP, _pack_tile, _PairLayout, gpu_ao2mo_strips
+from lib_pprpa.gpu_ao2mo import PAIR_BLK_CAP, PairLayout, gpu_ao2mo_strips, pack_tile
 from lib_pprpa.gpu_emulation import emulation_pays, fp64_emulation
 from lib_pprpa.gpu_mem import empty_pinned, free_bytes, pack_offset, plan_budget
 from lib_pprpa.gpu_multi import default_devices, each
@@ -171,9 +170,9 @@ def gdf_pair_factors(lpq, nocc):
 def _factor_blocks(nocc, nvir):
     """[(name, key, oa, ob, layout)]: each Gram block, its key in a factors dict, the first
     orbitals of its two pair indices in lpq, and its pair layout."""
-    return [("vvvv", "vv", nocc, nocc, _PairLayout(nvir, nvir, compact=True)),
-            ("oooo", "oo", 0, 0, _PairLayout(nocc, nocc, compact=True)),
-            ("oovv", "ov", 0, nocc, _PairLayout(nocc, nvir, compact=False))]
+    return [("vvvv", "vv", nocc, nocc, PairLayout(nvir, nvir, compact=True)),
+            ("oooo", "oo", 0, 0, PairLayout(nocc, nocc, compact=True)),
+            ("oovv", "ov", 0, nocc, PairLayout(nocc, nvir, compact=False))]
 
 
 def _check_factors(factors, nocc):
@@ -205,7 +204,8 @@ def _gdf_operator(factors, naux, nocc, nvir, multi, rows, pair_blk, resident, em
     t0 = log.init_timer()
     blocks = _factor_blocks(nocc, nvir)
     sink = _OperatorSink(nocc, nvir, multi, rows, log)
-    need = sum(s[-1] for s in operator_strips(nocc, nvir, multi, rows))   # bound: strips only shrink
+    # an upper bound: the built strips only shrink
+    need = sum(s[-1] for s in operator_strips(nocc, nvir, multi, rows))
     if resident is None:
         work = max(_gdf_block_bytes(layout, naux, upload) + sink.device_bytes(name)
                    for name, _, _, _, layout in blocks)
@@ -247,31 +247,18 @@ def _pair_factor(lpq, oa, ob, layout):
     return F
 
 
-def _gram_strip_width(layout, pair_blk, extra):
-    """Gram strip width in pairs: 8 b^2 + 8 npair b (a b x b tile and the packed rows of
-    the strip) within the free memory less ``extra``, whole rows, capped at PAIR_BLK_CAP."""
-    if pair_blk is None:
-        rest = max(0, plan_budget(free_bytes()) - extra)
-        lin = 8 * layout.npair
-        pair_blk = min(int((-lin + math.sqrt(lin * lin + 32 * rest)) / 16), PAIR_BLK_CAP)
-    blk = max(layout.min_blk, int(pair_blk))
-    if not layout.compact:
-        blk = (blk // layout.nB) * layout.nB
-    return min(blk, layout.npair)
-
-
 def _gdf_block(F, layout, name, sink, pair_blk, emulate, log):
     """Gram rows of block ``name`` strip by strip from its device factors F, each strip
     handed to ``sink``; the tiles at or above the diagonal of a strip are dropped by
-    _pack_tile."""
-    blk = _gram_strip_width(layout, pair_blk, sink.device_bytes(name))
+    pack_tile.  A strip of b pairs holds a b x b tile and the packed rows of the strip,
+    8 npair b bytes, beside the sink's device memory."""
+    rest = max(0, plan_budget(free_bytes()) - sink.device_bytes(name))
+    blk = layout.strip_width(rest, 8 * layout.npair, pair_blk)
     tasks = layout.split(0, layout.nA, blk)
     emit = sink.prepare(name, tasks)
     log.debug("GDF pair operator %s: npair=%d naux=%d pair_blk=%d strips=%d", name,
               layout.npair, F.shape[1], blk, len(tasks))
-    nbuf = max(pack_offset(layout.pairs(a, b)[1]) - pack_offset(layout.pairs(a, b)[0])
-               for a, b in tasks)
-    buf_all, tile_all = cp.empty(nbuf), cp.empty(blk * blk)
+    buf_all, tile_all = cp.empty(layout.packed_size(tasks)), cp.empty(blk * blk)
     for pa, pb in tasks:
         P0, P1 = layout.pairs(pa, pb)
         base = pack_offset(P0)
@@ -282,7 +269,7 @@ def _gdf_block(F, layout, name, sink, pair_blk, emulate, log):
             with fp64_emulation('eager' if emulate and emulation_pays(P1 - P0, Q1 - Q0)
                                 else None):
                 cublas.gemm("N", "T", F[P0:P1], F[Q0:Q1], out=tile)
-            _pack_tile(buf, tile, P0, Q0, base)
+            pack_tile(buf, tile, P0, Q0, base)
         emit(pa, pb, buf, base)
 
 
@@ -411,9 +398,9 @@ class _OperatorSink:
     rows again."""
     _KIND = {"vvvv": "vv", "oooo": "oo", "oovv": "ov"}
 
-    def __init__(self, nocc, nvir, multi, rows, log, device=False):
+    def __init__(self, nocc, nvir, multi, rows, log):
         self.nocc, self.nvir, self.multi, self.rows, self.log = nocc, nvir, multi, rows, log
-        self.device = device
+        self.device = False
         self.strips = []
         self._pairs = {}
         self.chkdir = self._writer = None

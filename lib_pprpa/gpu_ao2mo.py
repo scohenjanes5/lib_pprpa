@@ -1,28 +1,12 @@
-'''GPU (cupy) Gamma-point FFT ao2mo for pp-RPA: the active-space vvvv / oovv /
-oooo blocks as packed Gram matrices over MO pairs, built on the GPU.
+'''GPU (cupy) Gamma-point FFT ao2mo for pp-RPA: the active-space vvvv / oovv / oooo
+blocks as packed Gram matrices E[P, Q] = sum_G rho_P(G)* wG rho_Q(G) over MO pairs, as
+pyscf.pbc.df.fft_ao2mo with rho_pq(r) = mo_p(r) mo_q(r).
 
-Same FFT MO-integral transform as pyscf.pbc.df.fft_ao2mo, in cupy:
-  rho_pq(r) = mo_p(r) mo_q(r)  ->  fft  ->  E[(pq),(rs)] = sum_G rho_pq(G)* wG rho_rs(G)
-
-Each block is the symmetric Gram matrix E = vR rho^T of one pair set, stored as
-its lower triangle only (``pack_offset``): vvvv and oooo run over the compact
-pairs p >= q, P = p(p+1)/2 + q, since rho_pq = rho_qp for real orbitals; oovv
-runs over all pairs P = i nvir + a.  In the physicist convention pp-RPA uses,
-vvvv[a,b,c,d] = <ab|cd> = (ac|bd) = E[P(a,c), Q(b,d)] and oovv[i,j,a,b] = <ij|ab>
-= (ia|jb) = E[P(i,a), Q(j,b)]; ``pprpa_eri_gpu`` builds the pp-RPA pair-space
-operator from these rows, so the 8x (2x for oovv) larger physicist tensors are never formed.
-
-E is formed in row strips of the pair index: the potential of an outer strip is
-built once (FFT sub-batches into a fixed buffer) and contracted, one GEMM per
-strip pair, against every inner strip at or below it; the diagonal tile runs in
-``_DIAG_SPLIT`` row sub-strips, each only up to its own last column, so little
-of its upper triangle is computed and discarded.  Each tile is scattered
-into the packed rows of its outer strip on the device and the finished strip is
-copied to pinned host memory in one transfer, so with several ``devices`` the
-outer strips are simply dispatched over them (``gpu_multi``).  The strip width
-is chosen from the free device memory, whole MO rows at a time, and capped at
-``PAIR_BLK_CAP``.  Tiles wide enough to gain run as emulated fp64 GEMMs
-(``gpu_emulation``) where the device supports it.
+Each block keeps its lower triangle only (``pack_offset``); vvvv and oooo run over the
+compact pairs P = p(p+1)/2 + q, p >= q, oovv over P = i nvir + a.  In the physicist
+convention vvvv[a,b,c,d] = <ab|cd> = E[P(a,c), Q(b,d)] and oovv[i,j,a,b] = E[P(i,a), Q(j,b)].
+E is built in whole-row strips of the pair index sized from the free device memory, one
+GEMM per strip pair, dispatched over ``devices``; wide tiles run as emulated fp64 GEMMs.
 '''
 
 import math
@@ -34,27 +18,23 @@ from gpu4pyscf.pbc import tools as gtools
 
 from lib_pprpa.gpu_coulomb import codensity, coulomb_potential, half_kernel, mo_on_grid
 from lib_pprpa.gpu_emulation import emulation_pays, fp64_emulation
-from lib_pprpa.gpu_mem import (FFT_BATCH_MIN, empty_pinned, eri_bytes, free_bytes,
-                               max_fft_batch, pack_offset, plan_budget, pooled)
+from lib_pprpa.gpu_mem import (COULOMB_FFT_BYTES, FFT_BATCH_MIN, empty_pinned, eri_bytes,
+                               free_bytes, max_fft_batch, pack_offset, plan_budget, pooled)
 from lib_pprpa.gpu_multi import default_devices, each, run
 
-__all__ = ['gpu_ao2mo_blocks', 'gpu_ao2mo_strips', 'PAIR_BLK_CAP']
+__all__ = ['gpu_ao2mo_blocks', 'gpu_ao2mo_strips', 'pack_tile', 'PairLayout', 'PAIR_BLK_CAP']
 
-# Widest strip the planner chooses.  The fp64 tile GEMM on a B200 peaks near
-# b = 4800-5000 pairs and loses ~20% at 6000-7600, where the two operand strips
-# also pass 70 GB each.
+# Widest strip the planner chooses: the fp64 tile GEMM peaks near 5000 pairs.
 PAIR_BLK_CAP = 5000
-# Bytes per pair-gridpoint: the R2C potential chain (rho, half spectrum, real
-# vR and the two cuFFT work areas, measured at 56.4 on a 159^3 mesh) and the two
-# GEMM operand strips (vR and the inner codensity).
-_FFT_BYTES = 56
+# Bytes per pair-gridpoint of the two GEMM operand strips (vR and the inner codensity),
+# beside the Coulomb FFT pass's COULOMB_FFT_BYTES.
 _GEMM_BYTES = 16
 # Row sub-strips of the diagonal tile: k of them compute (k + 1) / 2k of it.  Beyond
 # 4 the saving is under 1% of the block's GEMM work and the GEMMs get thin.
 _DIAG_SPLIT = 4
 
 
-class _PairLayout:
+class PairLayout:
     '''Row-aligned strips over the pair index P = (p, q) of one block.
 
     Row p holds p + 1 pairs (q <= p) when ``compact`` and nB pairs otherwise.
@@ -84,6 +64,22 @@ class _PairLayout:
             a = b
         return out
 
+    def strip_width(self, rest, lin, pair_blk=None):
+        '''Strip width in pairs: the b with 8 b^2 + lin b <= ``rest`` bytes (a b x b tile
+        and ``lin`` bytes per pair), or ``pair_blk`` if given; capped at PAIR_BLK_CAP,
+        then rounded to whole rows within [one row, npair].'''
+        if pair_blk is None:
+            pair_blk = min(int((-lin + math.sqrt(lin * lin + 32 * rest)) / 16), PAIR_BLK_CAP)
+        blk = max(self.min_blk, int(pair_blk))
+        if not self.compact:
+            blk = (blk // self.nB) * self.nB
+        return min(blk, self.npair)
+
+    def packed_size(self, strips):
+        '''Largest number of packed Gram elements in the rows of one strip [(a, b)].'''
+        return max(pack_offset(self.pairs(a, b)[1]) - pack_offset(self.pairs(a, b)[0])
+                   for a, b in strips)
+
     def index_arrays(self):
         '''int32 device arrays: pair P -> (p, q).'''
         if self.compact:
@@ -110,13 +106,13 @@ _PACK_TILE = cp.ElementwiseKernel(
     'pprpa_pack_tile')
 
 
-def _pack_tile(buf, tile, P0, Q0, base):
+def pack_tile(buf, tile, P0, Q0, base):
     '''Write the tile E[P0:, Q0:] into ``buf``, the packed rows starting at offset ``base``.'''
     tile = cp.ascontiguousarray(tile)
     _PACK_TILE(tile, tile.shape[1], P0, Q0, base, buf, size=tile.size)
 
 
-def _plan_strips(layout, ngrid, mesh, pair_blk=None, nshare=1, extra=0):
+def _plan_strips(layout, ngrid, pair_blk=None, nshare=1, extra=0):
     '''(pair_blk, fft_blk): GEMM strip width and FFT sub-batch from free memory.
 
     The FFT sub-batch is gpu_mem.FFT_BATCH_MIN transforms, where cuFFT saturates,
@@ -128,15 +124,8 @@ def _plan_strips(layout, ngrid, mesh, pair_blk=None, nshare=1, extra=0):
     free = free_bytes() / nshare - extra
     budget = plan_budget(free)
     fblk = max(1, min(FFT_BATCH_MIN, max_fft_batch(ngrid), layout.npair))
-    if pair_blk is None:
-        rest = max(0, budget - _FFT_BYTES * ngrid * fblk)
-        lin = _GEMM_BYTES * ngrid + 8 * layout.npair
-        pair_blk = int((-lin + math.sqrt(lin * lin + 32 * rest)) / 16)
-        pair_blk = min(pair_blk, PAIR_BLK_CAP)
-    blk = max(layout.min_blk, int(pair_blk))
-    if not layout.compact:
-        blk = (blk // layout.nB) * layout.nB
-    blk = min(blk, layout.npair)
+    rest = max(0, budget - COULOMB_FFT_BYTES * ngrid * fblk)
+    blk = layout.strip_width(rest, _GEMM_BYTES * ngrid + 8 * layout.npair, pair_blk)
     return blk, min(fblk, blk)
 
 
@@ -169,7 +158,7 @@ def _strip(st, task, layout, mesh, emit, blk, fblk, emulate):
             ncol = (S1 if diag else Q1) - Q0
             with fp64_emulation('eager' if emulate and emulation_pays(S1 - S0, ncol) else None):
                 tile = vR[S0 - P0:S1 - P0].dot(rho_q[:ncol].T)
-            _pack_tile(buf, tile, S0, Q0, base)
+            pack_tile(buf, tile, S0, Q0, base)
     emit(pa, pb, buf, base)
 
 
@@ -179,15 +168,14 @@ def _block(per_dev, sel, mesh, name, sink, layout, pair_blk, devices, emulate, l
     ngrid = int(np.prod(mesh))
     nshare = max(devices.count(d) for d in devices)
     with cp.cuda.Device(devices[0]):
-        blk, fblk = _plan_strips(layout, ngrid, mesh, pair_blk, nshare, sink.device_bytes(name))
+        blk, fblk = _plan_strips(layout, ngrid, pair_blk, nshare, sink.device_bytes(name))
     # high rows own more tiles: first
     tasks = sorted((t for a, b in sink.todo(name, layout.nA) for t in layout.split(a, b, blk)),
                    reverse=True)
     if not tasks:
         return
     emit = sink.prepare(name, tasks)
-    nbuf = max(pack_offset(layout.pairs(a, b)[1]) - pack_offset(layout.pairs(a, b)[0])
-               for a, b in tasks)
+    nbuf = layout.packed_size(tasks)
     with cp.cuda.Device(devices[0]):
         emulated = emulate and emulation_pays(blk, blk)
     log.debug('ao2mo block %s: npair=%d pair_blk=%d fft_blk=%d strips=%d on %d device(s), '
@@ -275,7 +263,7 @@ def gpu_ao2mo_strips(cell, cocc, cvir, mesh, sink, pair_blk=None, devices=None, 
 
         for name, sel in (('vvvv', (1, 1)), ('oooo', (0, 0)), ('oovv', (0, 1))):
             nA, nB = per_dev[0][sel[0]].shape[0], per_dev[0][sel[1]].shape[0]
-            layout = _PairLayout(nA, nB, compact=sel[0] == sel[1])
+            layout = PairLayout(nA, nB, compact=sel[0] == sel[1])
             _block(per_dev, sel, mesh, name, sink, layout, pair_blk, devices, emulate, log)
             t0 = log.timer(f'ao2mo {name}', *t0)
         per_dev = None

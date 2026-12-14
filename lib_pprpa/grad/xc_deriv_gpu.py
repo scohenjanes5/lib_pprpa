@@ -17,11 +17,11 @@ import numpy as np
 import cupy as cp
 from pyscf.lib import logger
 from gpu4pyscf.dft.numint import _scale_ao
-from gpu4pyscf.pbc import tools as gtools
 from gpu4pyscf.pbc.df.fft import FFTDF
 from gpu4pyscf.pbc.dft import numint as pbc_numint
 from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
 
+from lib_pprpa.gpu_coulomb import hartree_sorted
 from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
 __all__ = ['xc_deriv_contracted']
@@ -180,9 +180,4 @@ def _hartree(cell, grids, idx, coords, dms, rho_d, blksize):
     if rho_d is not None:
         rho[0] = rho_d
     rho[1] *= 2
-    mesh = np.asarray(grids.mesh)
-    order = cp.asarray(idx)
-    rho_g = cp.empty_like(rho)
-    rho_g[:, order] = rho                              # mesh order for the FFT
-    v = gtools.ifft(gtools.get_coulG(cell, mesh=mesh) * gtools.fft(rho_g, mesh), mesh).real
-    return v[:, order]
+    return hartree_sorted(cell, np.asarray(grids.mesh), rho, idx)

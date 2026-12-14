@@ -1,14 +1,11 @@
 '''Shared pieces of the batched-FFT Coulomb kernels on the uniform grid (Gamma point).
 
 For a batch of real codensities rho_P(g) = A[a_P](g) B[b_P](g) the kernels form
-
-    vR = ifft(w(G) fft(rho)),   w = (vol / ngrid) 4 pi / |G|^2
-
-and contract vR with other codensities.  The transform runs real-to-complex on
-the half mesh; the kernel is symmetrised, (w(G) + w(-G)) / 2, because the C2R
-transform assumes a Hermitian spectrum while pyscf's ``ifft(...).real`` only
-ever sees the even part of w.  On the Nyquist planes of an even mesh in a
-non-orthogonal cell w is not even, and the plain half kernel is off by 1e-8.
+vR = ifft(w(G) fft(rho)), w = (vol / ngrid) 4 pi / |G|^2, and contract vR with other
+codensities.  The transform runs real-to-complex on the half mesh with the kernel
+symmetrised, (w(G) + w(-G)) / 2: C2R assumes a Hermitian spectrum and pyscf's
+``ifft(...).real`` only sees the even part of w, which differs from w on the Nyquist
+planes of an even mesh in a non-orthogonal cell.
 '''
 
 import threading
@@ -17,27 +14,26 @@ import numpy as np
 import cupy as cp
 import cupyx.scipy.fft as cufft
 from pyscf import lib
+from gpu4pyscf.pbc import tools as gtools
+from gpu4pyscf.pbc.df.fft import FFTDF
 from gpu4pyscf.pbc.dft import numint as gnumint
 
 from lib_pprpa.gpu_mem import free_bytes, plan_budget
 
-__all__ = ['ao_loop', 'mo_on_grid', 'codensity', 'half_kernel', 'coulomb_potential',
+__all__ = ['mo_on_grid', 'codensity', 'half_kernel', 'coulomb_potential', 'hartree_sorted',
            'exchange_coulG', 'ao_project', 'ao_force']
 
 _KPTS0 = np.zeros((1, 3))
 _GRID_BLK_MIN = 4096
-# Peak device bytes per (component, AO, grid point) of gpu4pyscf's eval_ao_kpts,
-# its output included: 8.0 for deriv 0 and 1 (NV63 dzvp, nao 819, H200) -- the
-# output alone, no transient.
+# Device bytes per (component, AO, grid point) of eval_ao_kpts: its output, no transient.
 _AO_BYTES = 8
-# Device threads (gpu_multi) take turns on the AO-grid passes: run on two devices
-# at once, mo_on_grid returned wrong MO grids (1e-4 to 1e-1 in the exchange).
+# AO-grid passes are serialised across device threads (gpu_multi).
 _AO_GRID_LOCK = threading.RLock()
 # batch shape whose cuFFT plans this thread's plan cache holds (coulomb_potential)
 _PLAN_SHAPE = threading.local()
 
 
-def ao_loop(cell, mesh, deriv=0, extra_per_point=0, blksize=None):
+def _ao_loop(cell, mesh, deriv=0, extra_per_point=0):
     '''AO values on the uniform grid in chunks, so the (ngrid, nao) array is never resident.
 
     Yields (g0, g1, aoT) with aoT (nao, g1-g0), real at Gamma, for ``deriv=0``;
@@ -50,9 +46,8 @@ def ao_loop(cell, mesh, deriv=0, extra_per_point=0, blksize=None):
     coords = cell.gen_uniform_grids(mesh)
     ngrid = len(coords)
     ncomp = 1 + 3 * deriv
-    if blksize is None:
-        blksize = plan_budget(free_bytes()) // (2 * (_AO_BYTES * ncomp * cell.nao
-                                                      + int(extra_per_point)))
+    blksize = plan_budget(free_bytes()) // (2 * (_AO_BYTES * ncomp * cell.nao
+                                                  + int(extra_per_point)))
     blksize = max(1, min(ngrid, max(_GRID_BLK_MIN, blksize)))
     with _AO_GRID_LOCK:
         try:
@@ -64,7 +59,7 @@ def ao_loop(cell, mesh, deriv=0, extra_per_point=0, blksize=None):
             cp.cuda.Device().synchronize()
 
 
-def mo_on_grid(cell, mo_coeffs, mesh, blksize=None):
+def mo_on_grid(cell, mo_coeffs, mesh):
     '''MO values on the uniform grid, one (nmo, ngrid) CuPy array per coefficient set;
     one AO evaluation serves every set.'''
     ngrid = int(np.prod(mesh))
@@ -72,7 +67,7 @@ def mo_on_grid(cell, mo_coeffs, mesh, blksize=None):
         mos = [cp.asarray(m, dtype=np.float64) for m in mo_coeffs]
         outs = [cp.empty((m.shape[1], ngrid)) for m in mos]
         extra = 8 * sum(m.shape[1] for m in mos)
-        for g0, g1, aoT in ao_loop(cell, mesh, extra_per_point=extra, blksize=blksize):
+        for g0, g1, aoT in _ao_loop(cell, mesh, extra_per_point=extra):
             for out, m in zip(outs, mos):
                 out[:, g0:g1] = m.T @ aoT
     return outs
@@ -105,7 +100,6 @@ def exchange_coulG(cell, mesh, omega, alpha, hyb, exxdiv):
     '''Kernel hyb * SR(omega) + alpha * LR(omega) of a hybrid's exact exchange (gpu4pyscf's
     ``weighted_coulG`` with lr_factor=alpha, sr_factor=hyb; the same kernel KRKS._get_jk
     applies), in ``get_coulG``'s normalisation: weighted_coulG carries the FFT weight kws.'''
-    from gpu4pyscf.pbc.df.fft import FFTDF
     kws = cp.asarray(cell.get_Gv_weights(mesh)[2])
     return FFTDF(cell).weighted_coulG(np.zeros(3), exxdiv, mesh, omega,
                                       lr_factor=alpha, sr_factor=hyb) / kws
@@ -139,12 +133,25 @@ def coulomb_potential(rho, mesh, w_half):
     return vR.reshape(rho.shape[0], -1)
 
 
+def hartree_sorted(cell, mesh, rho, order, coulG=None):
+    '''v_H[rho] = ifft(coulG fft(rho)).real, CuPy, for real densities rho (n, ngrid) or (ngrid,)
+    whose grid points come in the order ``order`` (``grids.argsort``, as block_loop with
+    sort_grids=True), returned in that order; coulG defaults to ``get_coulG`` on ``mesh``.'''
+    if coulG is None:
+        coulG = gtools.get_coulG(cell, mesh=mesh)
+    order = cp.asarray(order)
+    rho_g = cp.empty(rho.shape)
+    rho_g[..., order] = rho                            # mesh order for the FFT
+    v = gtools.ifft(coulG * gtools.fft(rho_g, mesh), mesh).real
+    return v[..., order]
+
+
 def ao_project(cell, mesh, W):
     '''(vol / ngrid) sum_g ao(g) W(g)^T, CuPy (nao, nket) on W's device: K C for the potential
     grids W (nket, ngrid) of an exchange K on the kets C.'''
     with W.device:
         K = cp.zeros((cell.nao, W.shape[0]))
-        for g0, g1, aoT in ao_loop(cell, mesh, extra_per_point=8 * W.shape[0]):
+        for g0, g1, aoT in _ao_loop(cell, mesh, extra_per_point=8 * W.shape[0]):
             K += aoT @ W[:, g0:g1].T
         return K * (cell.vol / W.shape[1])
 
@@ -155,7 +162,7 @@ def ao_force(cell, mesh, W, L):
     sign: ``eval_ao(deriv=1)`` differentiates by the electron coordinate.'''
     with W.device:
         G = cp.zeros((3, cell.nao, W.shape[0]))
-        for g0, g1, ao in ao_loop(cell, mesh, deriv=1, extra_per_point=8 * W.shape[0]):
+        for g0, g1, ao in _ao_loop(cell, mesh, deriv=1, extra_per_point=8 * W.shape[0]):
             Wc = cp.ascontiguousarray(W[:, g0:g1])
             for x in range(3):
                 G[x] += ao[1 + x].T @ Wc.T

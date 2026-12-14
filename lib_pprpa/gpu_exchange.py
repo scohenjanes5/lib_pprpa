@@ -1,15 +1,11 @@
-'''Gamma-point exact exchange on the uniform grid, W_i = sum_k lam_k u_k V[u_k v_i] for
-D = U diag(lam) U^T and kets v_i (V[rho] = ifft(w fft(rho))): K[D] v_i = (vol/ngrid) ao^T W_i,
-the exchange force the same W against the gradient AOs.  One real-to-complex codensity FFT per
-pair, by ``gpu_fft_chain`` on 7-smooth meshes, else cuFFT; ket grids and W stay on the device
-while the factor grids pass in blocks.  On the occupied kets o, D's blocks over the MOs
-(o M_oo o^T + c o^T + o c^T + D_vv, c = C_v M_vo) need the pairs o_j o_i once (W_i += s_j
-V[o_j o_i], s = c + o M_oo), n^2 pairs c_j o_i (W_i += o_j V[c_j o_i]) and D_vv's factors:
-``exchange_occ_ket`` takes these or D's factors, whichever has fewer pairs, with o and W on
-the whole grid; when those grids do not fit beside an FFT batch (n orbitals on a large mesh) it
-takes D's factors through ``exchange_ket``'s ket blocks instead.  ``exchange_cross_ket`` a CPHF
-density (1.5 n^2 pairs, not 2 n^2).  With ``L`` the ket and occupied passes give the exchange
-force instead of K C.
+'''Gamma-point exact exchange on the uniform grid: for D = U diag(lam) U^T and kets v_i,
+W_i = sum_k lam_k u_k V[u_k v_i] with V[rho] = ifft(w fft(rho)), K[D] v_i = (vol/ngrid) ao^T W_i,
+and the exchange force is the same W against the gradient AOs.  One real-to-complex codensity
+FFT per pair (``gpu_fft_chain`` on 7-smooth meshes, else cuFFT).  ``exchange_ket`` passes the
+factor grids in blocks over device-resident ket blocks; ``exchange_occ_ket`` on the occupied
+kets uses D's blocks (o M_oo o^T + c o^T + o c^T + D_vv, c = C_v M_vo) or its factors,
+whichever has fewer pairs; ``exchange_cross_ket`` a CPHF density in 1.5 n^2 pairs.  With ``L``
+the ket and occupied passes give the exchange force instead of K C.
 '''
 
 import numpy as np
@@ -105,7 +101,7 @@ def projector(C, ovlp):
     return proj
 
 
-def _plan(cell, mesh, nket, rank):
+def _plan(mesh, nket, rank):
     '''Ket block, factor block and FFT batch sizes from the free device memory.'''
     ngrid = int(np.prod(mesh))
     per_point = plan_budget(free_bytes()) // ngrid
@@ -166,7 +162,7 @@ def _diagonal(oo, cross):
             and not bool(cp.any(cp.asarray(oo) - cp.diag(cp.diagonal(cp.asarray(oo))))))
 
 
-def _occ_grids(cell, mesh, o, w_half, oo=None, cross=None, lam=None, U=None, log=None):
+def _occ_grids(cell, mesh, o, w_half, log, oo=None, cross=None, lam=None, U=None):
     '''W (n, ngrid) on the kets o (nao, n) of D = o oo o^T + cross o^T + o cross^T
     + U diag(lam) U^T, the parts given: the pairs o_j o_i (j >= i) once with s = cross + o oo,
     the n^2 pairs c_j o_i, the factor pairs u_k o_i.  Holds o, W and s or c on the grid,
@@ -191,8 +187,7 @@ def _occ_grids(cell, mesh, o, w_half, oo=None, cross=None, lam=None, U=None, log
         sums = _PotentialSum(mesh, w_half, _fft_batch(ngrid))
         jj, ii = np.tril_indices(n)
         jidx, iidx = (cp.asarray(a, dtype=np.int32) for a in (jj, ii))
-        if log is not None:
-            log.debug('exchange: %d o o pairs, %d per FFT', len(jj), sums.pb)
+        log.debug('exchange: %d o o pairs, %d per FFT', len(jj), sums.pb)
         for p0, p1 in lib.prange(0, len(jj), sums.pb):
             j, i = jj[p0:p1], ii[p0:p1]
             P = np.arange(p1 - p0)
@@ -208,8 +203,7 @@ def _occ_grids(cell, mesh, o, w_half, oo=None, cross=None, lam=None, U=None, log
         sums = _PotentialSum(mesh, w_half, _fft_batch(ngrid))
         iidx = cp.repeat(cp.arange(n, dtype=np.int32), n)
         jidx = cp.tile(cp.arange(n, dtype=np.int32), n)
-        if log is not None:
-            log.debug('exchange: %d c o pairs, %d per FFT', n * n, sums.pb)
+        log.debug('exchange: %d c o pairs, %d per FFT', n * n, sums.pb)
         for p0, p1 in lib.prange(0, n * n, sums.pb):
             P = np.arange(p0, p1)
             sums.add(W, sg, og, jidx, iidx, p0, p1, og, ones, P // n, P - p0, P % n)
@@ -221,9 +215,8 @@ def _occ_grids(cell, mesh, o, w_half, oo=None, cross=None, lam=None, U=None, log
         ub = int(_FACTOR_SHARE / (1 - _KET_SHARE) * per_point) // 8
         ub = max(1, min(U.shape[1], ub))
         pb = _fft_batch(ngrid, 8 * ub)
-        if log is not None:
-            log.debug('exchange: %d factor pairs, factor blocks %d, %d per FFT',
-                      U.shape[1] * n, ub, pb)
+        log.debug('exchange: %d factor pairs, factor blocks %d, %d per FFT',
+                  U.shape[1] * n, ub, pb)
         _grids(cell, mesh, lam, U, og, W, ub, pb, w_half)
     return W
 
@@ -262,7 +255,7 @@ def exchange_ket(cell, mesh, lam, U, ket, coulG, L=None, verbose=None):
     U, ket, lam = (cp.asarray(a, dtype=np.float64) for a in (U, ket, lam))
     w_half = half_kernel(coulG, mesh)
     nket = ket.shape[1]
-    kb, ub, pb = _plan(cell, mesh, nket, U.shape[1])
+    kb, ub, pb = _plan(mesh, nket, U.shape[1])
     log.debug('%s: rank %d, ket %d in blocks of %d, factor blocks %d, %d pairs per FFT%s', what,
               U.shape[1], nket, kb, ub, pb,
               ' (five-pass FFT)' if gpu_fft_chain.applies(mesh) else '')
@@ -289,7 +282,7 @@ def exchange_cross_ket(cell, mesh, ket, cross, coulG, verbose=None):
     mesh = np.asarray(mesh, dtype=int)
     n = ket.shape[1]
     ket, cross = (cp.asarray(a, dtype=np.float64) for a in (ket, cross))
-    W = _occ_grids(cell, mesh, ket, half_kernel(coulG, mesh), cross=cross, log=log)
+    W = _occ_grids(cell, mesh, ket, half_kernel(coulG, mesh), log, cross=cross)
     K = ao_project(cell, mesh, W)
     log.timer(f'cross exchange: {n * (n + 1) // 2 + n * n} codensity pairs', *t0)
     return K
@@ -312,7 +305,7 @@ def exchange_occ_ket(cell, mesh, M, mo, occ, coulG, L=None, verbose=None):
         log.info('%s: %d occupied grids do not fit on the device; %d factor pairs in ket '
                  'blocks', what, o.shape[1], len(lam) * o.shape[1])
         return exchange_ket(cell, mesh, lam, U, o, coulG, L=L, verbose=log)
-    W = _occ_grids(cell, mesh, o, half_kernel(coulG, mesh), log=log, **parts)
+    W = _occ_grids(cell, mesh, o, half_kernel(coulG, mesh), log, **parts)
     out = ao_project(cell, mesh, W) if L is None else ao_force(cell, mesh, W, L)
     log.timer(f'{what} on the occupied kets: {pairs} codensity pairs', *t0)
     return out

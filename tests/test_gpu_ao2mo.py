@@ -49,11 +49,11 @@ def test_pack_offset_and_eri_bytes():
 def test_pair_layout_and_pack_tile(compact, blk):
     """Every strip width packs the lower triangle of the Gram matrix exactly once."""
     import cupy as cp
-    from lib_pprpa.gpu_ao2mo import _PairLayout, _pack_tile
+    from lib_pprpa.gpu_ao2mo import PairLayout, pack_tile
     from lib_pprpa.gpu_mem import pack_offset
     rng = np.random.default_rng(0)
     nA, nB = 4, (4 if compact else 3)
-    layout = _PairLayout(nA, nB, compact)
+    layout = PairLayout(nA, nB, compact)
     npair = layout.npair
     assert npair == (pack_offset(nA) if compact else nA * nB)
     E = rng.standard_normal((npair, npair))
@@ -65,7 +65,7 @@ def test_pair_layout_and_pack_tile(compact, blk):
         buf = cp.full(pack_offset(P1) - base, np.nan)
         for ra, rb in layout.split(0, pb, blk):
             Q0, Q1 = layout.pairs(ra, rb)
-            _pack_tile(buf, cp.asarray(E[P0:P1, Q0:Q1]), P0, Q0, base)
+            pack_tile(buf, cp.asarray(E[P0:P1, Q0:Q1]), P0, Q0, base)
         buf.get(out=out[base:base + buf.size])
     assert not np.isnan(out).any()
     np.testing.assert_array_equal(out, E[np.tril_indices(npair)])

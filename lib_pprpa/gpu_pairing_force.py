@@ -1,26 +1,12 @@
-'''Pairing-exchange force of the Gamma-point pp-RPA gradient for X = C M C^T.
+'''Pairing-exchange force of the Gamma-point pp-RPA gradient for X = C M C^T, L = C M.
 
-The CPU reference (``grad.pprpa_gamma``) forms vk[x]_il = -sum_jk (d_x i j|k l) X_jk
-and adds 2 sum_{i in A} sum_l vk[x]_il X_il.  The amplitude density
-X = C_v x C_v^T + C_o y C_o^T is C M C^T with C = [C_v, C_o] and M = diag(x, y),
-so X = L C^T with L = C M.  With the orbitals on the uniform grid,
-
-    de[A, x]   = -2 sum_{i in A} sum_m L_im G[x, i, m]
-    G[x, i, m] = (vol/ngrid) sum_g d_x ao_i(g) W_m(g)
-    W_m        = sum_n phiL_n W[phiC_n phiC_m]          (bare Coulomb, G=0 dropped)
-
-one FFT pass over the r(r+1)/2 codensity pairs (the potential is symmetric in
-n, m) and one chunked pass over the gradient AOs.  phiL = M^T phiC is kept on
-the device when it fits and otherwise rebuilt from phiC block by block.  Exact
-for a general M, so singlet and triplet amplitudes need no symmetric/antisymmetric
-split.  The sign: ``eval_ao(deriv=1)`` differentiates with respect to the electron
-coordinate; the nuclear derivative flips it.
-
-W is also the ket grid of the exchange of X itself, K[X] C = (vol/ngrid) sum_g ao W^T
-with K_pq = sum_jk (pj|kq) X_jk, so one ``pair_potential_lowrank`` serves the relaxed
-density's exchange (``gpu_coulomb.ao_project``) and the force.  With several
-``devices`` the FFT batches of pairs are dispatched over them (``gpu_multi``) and the
-partial W are added on the first; the AO passes run on W's device.
+As ``grad.pprpa_gamma`` (vk[x]_il = -sum_jk (d_x i j|k l) X_jk traced with 2 X over i in A):
+    de[A, x] = -2 sum_{i in A} sum_m L_im (vol/ngrid) sum_g d_x ao_i(g) W_m(g),
+    W_m = sum_n phiL_n W[phiC_n phiC_m]  (bare Coulomb, G=0 dropped, phiL = M^T phiC),
+one FFT pass over the r(r+1)/2 codensity pairs and one pass over the gradient AOs.  Exact for
+a general M (``hermi=0``: singlet and triplet amplitudes alike); the sign: ``eval_ao(deriv=1)``
+differentiates by the electron coordinate.  W is also the ket grid of K[X] C
+(``gpu_coulomb.ao_project``), so one ``pair_potential_lowrank`` serves both.
 '''
 
 import numpy as np

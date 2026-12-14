@@ -1,23 +1,12 @@
 '''FFTDF whose Gamma-point exchange comes from the factors of the density, in bounded memory.
 
-gpu4pyscf's ``fft_jk.get_k_kpts`` holds the AO values, the AO x density products and the
-potential on the whole grid, three (nao, ngrid) arrays, and transforms nao * nocc codensities
-complex-to-complex.  Here D = U diag(lam) U^T (the occupied MOs of an orbital-tagged density,
-otherwise the eigen-factors of D over an orthonormalised AO basis C) and K C comes from
-``gpu_exchange.exchange_ket``: rank x nmo real codensities, the C columns in blocks sized to
-the free memory; K = P^T K P with P the S-projector onto the span of C (exact there).  k-points
+gpu4pyscf's ``fft_jk.get_k_kpts`` holds three (nao, ngrid) arrays and transforms nao * nocc
+codensities complex-to-complex.  Here D = U diag(lam) U^T (the occupied MOs of an
+orbital-tagged density, otherwise the eigen-factors of D over an orthonormalised AO basis C)
+and K C comes from ``gpu_exchange.exchange_ket``: rank x nmo real codensities, the C columns
+in blocks sized to the free memory; K = P^T K P with P the S-projector onto the span of C
+(exact there).  Optional ACE for orbital-tagged densities (``LowRankFFTDF.ace``).  k-points
 and J go to FFTDF.
-
-With ``ace`` set, an orbital-tagged density gets the adaptively compressed exchange (Lin,
-JCTC 12, 2242 (2016)): W = K C_occ from the occupied pairs alone (``exchange_occ_ket``,
-nocc (nocc + 1) / 2 codensities instead of nocc x nmo; when its occupied grids and W do not
-fit on the device at once, ket blocks over nocc^2 codensities) and
-
-    K_ace = W (C_occ^T W)^-1 W^T,
-
-exact on the occupied orbitals (K_ace C_occ = K C_occ), so the energy, the orbital gradient
-and the converged density are those of the full exchange.  The virtual orbitals of the ACE
-Fock are not: ``full_exchange_orbitals`` rebuilds them from one full-exchange Fock.
 '''
 
 import numpy as np
@@ -35,8 +24,15 @@ _LINDEP_TOL = 1e-10
 
 
 class LowRankFFTDF(FFTDF):
-    '''FFTDF with the low-rank, memory-bounded exchange of a Gamma-point density; with
-    ``ace`` the adaptively compressed exchange of an orbital-tagged one.'''
+    '''FFTDF with the low-rank, memory-bounded exchange of a Gamma-point density.
+
+    With ``ace`` set, an orbital-tagged density gets the adaptively compressed exchange (Lin,
+    JCTC 12, 2242 (2016)): W = K C_occ from the occupied pairs alone (``exchange_occ_ket``,
+    nocc (nocc + 1) / 2 codensities instead of nocc x nmo) and K_ace = W (C_occ^T W)^-1 W^T,
+    exact on the occupied orbitals (K_ace C_occ = K C_occ), so the energy, the orbital
+    gradient and the converged density are those of the full exchange.  The virtual orbitals
+    of the ACE Fock are not: ``full_exchange_orbitals`` rebuilds them from one full Fock.
+    '''
 
     ace = False
 

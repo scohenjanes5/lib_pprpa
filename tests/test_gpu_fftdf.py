@@ -128,7 +128,7 @@ def test_exchange_in_blocks(monkeypatch):
     ngrid = int(np.prod(cell.mesh))
     # plan_budget keeps 512 MiB back: 240 bytes per grid point remain
     monkeypatch.setattr(gx, "free_bytes", lambda: 240 * ngrid + 512 * 1024**2)
-    assert gx._plan(cell, cell.mesh, cell.nao, cell.nao) == (4, 12, 1)
+    assert gx._plan(cell.mesh, cell.nao, cell.nao) == (4, 12, 1)
     for d, ref in zip((dm, dm_plain), one):
         got = cp.asnumpy(LowRankFFTDF(cell, KPTS).get_jk(d, **args)[1])
         assert np.abs(got - ref).max() < 1e-12 * np.abs(ref).max()

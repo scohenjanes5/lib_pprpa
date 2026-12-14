@@ -1,32 +1,21 @@
-'''Gamma-point KS response (J + fxc)[D] on the uniform grid in two AO passes, or one with a ``jk``.
-
-gpu4pyscf's ``KRKS.gen_response`` builds fxc[D] (density and potential passes) and
-J[D] (FFTDF ``get_j``: two more) apart: three passes, four nao^2 x ngrid products.
-Here one density pass serves both (rho1[0] is J's density), J's potential joins the
-fxc weights, and one potential pass builds the matrix: two passes, two products.  With
-a ``ket`` (the occupied orbitals of a CPHF iteration) it returns V @ ket directly from
-Z = ao0^T (aow ket) + aow^T (ao0 ket), 2 nk / nao of a nao^2 product.  A stack of
-densities shares the AO evaluations of both passes.  A ``jk`` hook (another density fitting,
-its exact exchange) takes J off the grid: the weights fxc rho1 are local, and one pass per AO
-block builds rho1 and Z.  There the CPHF form D = c ket^T + ket c^T gives ao0 D from
-ao0 [c | ket], nk-wide products in place of eval_rho's nao^2 one.  LDA/GGA, real symmetric
-D (``hermi=1``); matches ``gen_response`` up to the summation order.  The reference density,
-vxc and fxc stay on ``respond.reference_xc``.
-
-Without a ``jk``, a hybrid's exchange -K[D]/2 comes from D over the MOs (``gpu_exchange``),
-exact on the MO span: without a ket from D's eigen-factors on every MO (V P with P the
-S-projector onto the MOs), on the ket (the occupied MOs) from D's occupied/virtual blocks or
-factors, whichever takes fewer codensity pairs, and for the CPHF form D = cross ket^T +
-ket cross^T from 1.5 nocc^2 pairs (``exchange_cross_ket``), not the nao^2 of FFTDF ``get_k``.
+'''Gamma-point KS response (J + fxc - K/2)[D] on the uniform grid, as gpu4pyscf's
+``KRKS.gen_response`` (LDA/GGA and their hybrids, real symmetric D, ``hermi=1``) up to the
+summation order.  One density pass serves fxc and J (rho1[0] is J's density) and one
+potential pass builds the matrix, or with a ``ket`` V @ ket directly from
+Z = ao0^T (aow ket) + aow^T (ao0 ket); a stack of densities shares the AO evaluations.  A
+``jk`` hook (another density fitting, its exact exchange) replaces J and K: then one pass per
+AO block builds rho1 and Z, from ao0 [c | ket] for the CPHF form D = c ket^T + ket c^T.
+Without one, a hybrid's -K[D]/2 comes from D over the MOs (``gpu_exchange``), exact on their
+span.
 '''
 
 import numpy as np
 import cupy as cp
-from gpu4pyscf.lib.cupy_helper import contract
+from gpu4pyscf.lib.cupy_helper import contract, transpose_sum
 from gpu4pyscf.pbc import tools as gtools
 from gpu4pyscf.pbc.dft.numint import _scale_ao
 
-from lib_pprpa.gpu_coulomb import exchange_coulG
+from lib_pprpa.gpu_coulomb import exchange_coulG, hartree_sorted
 from lib_pprpa.gpu_exchange import (exchange_cross_ket, exchange_ket, exchange_occ_ket, factor,
                                     projector)
 
@@ -76,10 +65,10 @@ def fused_response(cell, kmf, jk=None):
     weight = cell.vol / ngrid
     rho0, vxc, fxc = ni.cache_xc_kernel1(cell, grids, xc, kmf.make_rdm1(), 0, _KPTS0,
                                          is_rhf=True)
-    order = cp.asarray(grids.argsort(tile=8))              # block_loop(sort_grids=True)
     if jk is None:
         mesh = np.asarray(cell.mesh)
         coulG = gtools.get_coulG(cell, mesh=mesh)
+        order = cp.asarray(grids.argsort(tile=8))          # block_loop(sort_grids=True)
 
     def blocks():
         p0 = 0
@@ -101,12 +90,16 @@ def fused_response(cell, kmf, jk=None):
         for p0, p1, ao_ks in blocks():
             rho[:, :, p0:p1] = eval_rho(ao_ks, dms)
         wv = fxc_weights(rho, 0, ngrid)
-        rho_g = cp.empty((len(dms), ngrid))
-        rho_g[:, order] = rho[:, 0]
-        vj = gtools.ifft(coulG * gtools.fft(rho_g, mesh), mesh).real
-        wv[:, 0] += vj[:, order] * weight
+        wv[:, 0] += hartree_sorted(cell, mesh, rho[:, 0], order, coulG) * weight
         wv[:, 0] *= .5                 # the matrix is Z + Z^T, as _vxc_mat with hermi=1
         return wv
+
+    def values(ao):
+        '''The AO values of a block, without the GGA gradient components.'''
+        return ao if xctype == 'LDA' else ao[0]
+
+    def on_ket(ao, ket):
+        return None if ket is None else values(ao) @ ket
 
     def scaled(ao, wv):
         return _scale_ao(ao, wv[0]) if xctype == 'LDA' else _scale_ao(ao[:4], wv)
@@ -121,6 +114,8 @@ def fused_response(cell, kmf, jk=None):
         proj = projector(mo, cell.pbc_intor('int1e_ovlp', hermi=1))
 
     def exchange(dm, ket, cross):
+        '''K[dm] (times ket), exact on the MO span: D's factors on every MO times the
+        S-projector, on the occupied ket ``exchange_occ_ket``, for cross 1.5 nocc^2 pairs.'''
         if cross is not None:
             return exchange_cross_ket(cell, mesh, ket, cross, coulG_k, verbose=kmf.verbose)
         M = proj @ dm @ proj.T
@@ -133,7 +128,7 @@ def fused_response(cell, kmf, jk=None):
 
     def add_products(Z, ao, wvs, ket, aok):
         '''Z[t] += the block's potential products for the weights wvs[t] (ncomp, g).'''
-        ao0 = ao if xctype == 'LDA' else ao[0]
+        ao0 = values(ao)
         for z, w in zip(Z, wvs):
             aow = scaled(ao, w)
             if ket is None:
@@ -145,20 +140,17 @@ def fused_response(cell, kmf, jk=None):
     def respond(dm, ket=None, cross=None):
         dms = dm[None] if dm.ndim == 2 else dm
         nk = cell.nao if ket is None else ket.shape[1]
+        if cross is not None and (ket is None or len(dms) != 1):
+            raise ValueError('cross: one density and its ket')
         Z = cp.zeros((len(dms), cell.nao, nk))
         if jk is None:
-            if cross is not None and (ket is None or len(dms) != 1):
-                raise ValueError('cross: one density and its ket')
             wv = potential_weights(dms)
             for p0, p1, ao_ks in blocks():
                 ao = ao_ks[0]
-                aok = None if ket is None else (ao if xctype == 'LDA' else ao[0]) @ ket
-                add_products(Z, ao, wv[:, :, p0:p1], ket, aok)
+                add_products(Z, ao, wv[:, :, p0:p1], ket, on_ket(ao, ket))
         else:
             use_cross = cross is not None
             if use_cross:
-                if ket is None or len(dms) != 1:
-                    raise ValueError('cross: one density and its ket')
                 kc = cp.hstack([cross, ket])
                 kc_swap = cp.vstack([ket.T, cross.T])
             for p0, p1, ao_ks in blocks():
@@ -168,12 +160,12 @@ def fused_response(cell, kmf, jk=None):
                     rho = rho[None]
                 else:
                     rho = eval_rho(ao_ks, dms)
-                    aok = None if ket is None else (ao if xctype == 'LDA' else ao[0]) @ ket
+                    aok = on_ket(ao, ket)
                 wv = fxc_weights(rho, p0, p1)
                 wv[:, 0] *= .5
                 add_products(Z, ao, wv, ket, aok)
         if ket is None:
-            Z = Z + Z.transpose(0, 2, 1)
+            transpose_sum(Z)
         if jk is not None:
             Z += jk(dms, ket, cross)
         if hybrid:
