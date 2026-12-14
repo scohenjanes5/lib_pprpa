@@ -18,8 +18,8 @@ from lib_pprpa.gpu_coulomb import (ao_force, ao_project, codensity, coulomb_pote
                                    half_kernel, mo_on_grid)
 from lib_pprpa.gpu_mem import EXCHANGE_FFT_BYTES, free_bytes, max_fft_batch, plan_budget
 
-__all__ = ['factor', 'projector', 'exchange_ket', 'exchange_cross_ket', 'exchange_occ_ket',
-           'reference_exchange_force']
+__all__ = ['PotentialSum', 'factor', 'pair_terms', 'projector', 'exchange_ket',
+           'exchange_cross_ket', 'exchange_occ_ket', 'reference_exchange_force']
 
 # Shares of the per-grid-point budget: ket grids + their W, factor grids; the rest is the FFT batch.
 _KET_SHARE = 0.3
@@ -62,7 +62,7 @@ def _accumulate(W, V, S, scale, target, pair, src):
     _ACCUMULATE(V, S, scale, rows, ptr, pair, src, ngrid, W, size=len(rows) * ngrid)
 
 
-class _PotentialSum:
+class PotentialSum:
     '''W[target_k] += scale[src_k] S[src_k] V[A[a_P] B[b_P]], P = p0 + pair_k, for one FFT batch
     of at most ``pb`` codensities: gpu_fft_chain on a mesh it applies to, else codensity,
     cuFFT and _accumulate.'''
@@ -78,6 +78,16 @@ class _PotentialSum:
             _accumulate(W, V, S, scale, target, pair, src)
         else:
             self.chain.add(W, A, B, aidx, bidx, p0, p1, S, scale, *_csr(target, pair, src))
+
+
+def pair_terms(jj, ii, p0, p1):
+    '''(target, pair, src), NumPy, of the pairs [p0, p1) of (jj, ii), j >= i, for
+    ``PotentialSum.add``: W_i += s_j V[o_j o_i] and, off the diagonal, W_j += s_i V[o_j o_i],
+    the exchange of D = s o^T on the kets o.'''
+    j, i = jj[p0:p1], ii[p0:p1]
+    P = np.arange(p1 - p0)
+    off = i < j
+    return np.concatenate([i, j[off]]), np.concatenate([P, P[off]]), np.concatenate([j, i[off]])
 
 
 def factor(M, C):
@@ -140,7 +150,7 @@ def _grids(cell, mesh, lam, U, ket_grid, W, ub, pb, w_half):
     '''W (nket, ngrid) += the factor terms of U diag(lam) U^T on the ket grids ``ket_grid``,
     the factor grids evaluated ``ub`` columns of U at a time, ``pb`` codensities per FFT.'''
     nket = ket_grid.shape[0]
-    sums = _PotentialSum(mesh, w_half, pb)
+    sums = PotentialSum(mesh, w_half, pb)
     for k0, k1 in lib.prange(0, U.shape[1], ub):
         u, = mo_on_grid(cell, [U[:, k0:k1]], mesh)
         lu = lam[k0:k1]
@@ -184,23 +194,19 @@ def _occ_grids(cell, mesh, o, w_half, log, oo=None, cross=None, lam=None, U=None
     W = cp.zeros_like(og)
     if paired:
         # pairs (j, i <= j) row-major; W_i += s_j V_ji and, off the diagonal, W_j += s_i V_ji
-        sums = _PotentialSum(mesh, w_half, _fft_batch(ngrid))
+        sums = PotentialSum(mesh, w_half, _fft_batch(ngrid))
         jj, ii = np.tril_indices(n)
         jidx, iidx = (cp.asarray(a, dtype=np.int32) for a in (jj, ii))
         log.debug('exchange: %d o o pairs, %d per FFT', len(jj), sums.pb)
         for p0, p1 in lib.prange(0, len(jj), sums.pb):
-            j, i = jj[p0:p1], ii[p0:p1]
-            P = np.arange(p1 - p0)
-            off = i < j
-            sums.add(W, og, og, jidx, iidx, p0, p1, sg, scale, np.concatenate([i, j[off]]),
-                     np.concatenate([P, P[off]]), np.concatenate([j, i[off]]))
+            sums.add(W, og, og, jidx, iidx, p0, p1, sg, scale, *pair_terms(jj, ii, p0, p1))
         sums = jidx = iidx = None
     if cross is not None:
         if oo is not None:                 # sg held s, not the cross grids
             sg = None
             sg, = mo_on_grid(cell, [cross], mesh)
         # pairs (i, j) ket-major, P = i * n + j; W_i += o_j V[c_j o_i]
-        sums = _PotentialSum(mesh, w_half, _fft_batch(ngrid))
+        sums = PotentialSum(mesh, w_half, _fft_batch(ngrid))
         iidx = cp.repeat(cp.arange(n, dtype=np.int32), n)
         jidx = cp.tile(cp.arange(n, dtype=np.int32), n)
         log.debug('exchange: %d c o pairs, %d per FFT', n * n, sums.pb)

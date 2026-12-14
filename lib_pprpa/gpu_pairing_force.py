@@ -3,9 +3,9 @@
 As ``grad.pprpa_gamma`` (vk[x]_il = -sum_jk (d_x i j|k l) X_jk traced with 2 X over i in A):
     de[A, x] = -2 sum_{i in A} sum_m L_im (vol/ngrid) sum_g d_x ao_i(g) W_m(g),
     W_m = sum_n phiL_n W[phiC_n phiC_m]  (bare Coulomb, G=0 dropped, phiL = M^T phiC),
-one FFT pass over the r(r+1)/2 codensity pairs and one pass over the gradient AOs.  Exact for
-a general M (``hermi=0``: singlet and triplet amplitudes alike); the sign: ``eval_ao(deriv=1)``
-differentiates by the electron coordinate.  W is also the ket grid of K[X] C
+one FFT pass over the r(r+1)/2 codensity pairs (``gpu_exchange.PotentialSum``) and one pass
+over the gradient AOs.  Exact for a general M (``hermi=0``: singlet and triplet amplitudes
+alike); the sign: ``eval_ao(deriv=1)`` differentiates by the electron coordinate.  W is also the ket grid of K[X] C
 (``gpu_coulomb.ao_project``), so one ``pair_potential_lowrank`` serves both.
 '''
 
@@ -15,7 +15,8 @@ from pyscf import lib
 from pyscf.lib import logger
 from gpu4pyscf.pbc import tools as gtools
 
-from lib_pprpa.gpu_coulomb import ao_force, codensity, coulomb_potential, half_kernel, mo_on_grid
+from lib_pprpa.gpu_coulomb import ao_force, half_kernel, mo_on_grid
+from lib_pprpa.gpu_exchange import PotentialSum, pair_terms
 from lib_pprpa.gpu_mem import (EXCHANGE_FFT_BYTES, FFT_BATCH_MIN, free_bytes, max_fft_batch,
                                plan_budget)
 from lib_pprpa.gpu_multi import default_devices, each, run
@@ -25,17 +26,18 @@ __all__ = ['pairing_k_force_lowrank', 'pair_potential_lowrank']
 
 def _potential(cell, mesh, C, M, keep, store_phil, devices, log):
     '''W (len(keep), ngrid) CuPy on devices[0] for the columns ``keep`` of C, over the pairs
-    of kept columns.  The FFT batches of pairs are dispatched over ``devices``; each rank
-    accumulates its own W and the partials are added on devices[0].'''
+    of kept columns: ``gpu_exchange``'s pair pass for D = phiL phiC^T.  The FFT batches of pairs
+    are dispatched over ``devices``; each rank accumulates its own W and the partials are added
+    on devices[0].'''
     t0 = log.init_timer()
     r = len(keep)
     ngrid = int(np.prod(mesh))
     devices = default_devices(devices)
     nshare = max(devices.count(d) for d in devices)
     Mk = M[:, keep]                                         # (nC, r)
-    # pairs (n, m) with m <= n, row n contiguous; codensities index phiC
-    n_idx, m_idx = np.tril_indices(r)
-    npair = len(n_idx)
+    # pairs (j, i <= j) of kept columns, row-major; codensities index phiC
+    jj, ii = np.tril_indices(r)
+    npair = len(jj)
     with cp.cuda.Device(devices[0]):
         # planned before setup: each rank on a device holds phiC and its W
         free = free_bytes() - nshare * (C.shape[1] + r) * ngrid * 8
@@ -46,48 +48,29 @@ def _potential(cell, mesh, C, M, keep, store_phil, devices, log):
         free -= phil_bytes
         fft_bytes = EXCHANGE_FFT_BYTES
     else:
-        fft_bytes = EXCHANGE_FFT_BYTES + 8                   # rebuilt phiL rows
-    # the rebuilt rows take one more row than the batch (rows_buf)
-    blk = (plan_budget(free) - (0 if store_phil else 8 * ngrid)) // (fft_bytes * ngrid)
-    blk = max(1, min(npair, blk, max_fft_batch(ngrid)))
+        fft_bytes = EXCHANGE_FFT_BYTES + 16                 # a batch's phiL rows, two per pair
+    blk = max(1, min(npair, plan_budget(free) // (fft_bytes * ngrid), max_fft_batch(ngrid)))
     log.debug('pairing potential: rank %d, store_phil %s, %d pairs per FFT batch, %d device(s)',
               r, store_phil, blk, len(devices))
 
     def setup(rank):
         phiC, = mo_on_grid(cell, [C], mesh)
         Mk_d = cp.asarray(Mk)
+        w_half = half_kernel(gtools.get_coulG(cell, mesh=mesh), mesh)
         return dict(phiC=phiC, Mk=Mk_d, phiL=Mk_d.T @ phiC if store_phil else None,
-                    n=cp.asarray(keep[n_idx], dtype=np.int32),
-                    m=cp.asarray(keep[m_idx], dtype=np.int32),
-                    w_half=half_kernel(gtools.get_coulG(cell, mesh=mesh), mesh),
-                    W=cp.zeros((r, ngrid)))
+                    j=cp.asarray(keep[jj], dtype=np.int32), i=cp.asarray(keep[ii], dtype=np.int32),
+                    ones=cp.ones(r), sums=PotentialSum(mesh, w_half, blk), W=cp.zeros((r, ngrid)))
 
     def work(rank, st, task):
         p0, p1 = task
-        phiC, phiL, W = st['phiC'], st['phiL'], st['W']
-        V = coulomb_potential(codensity(phiC, phiC, st['n'], st['m'], p0, p1), mesh,
-                              st['w_half'])
-        scratch = cp.empty((p1 - p0, ngrid))
-        rows_buf = None if store_phil else cp.empty((p1 - p0 + 1, ngrid))
-        rows, starts = np.unique(n_idx[p0:p1], return_index=True)
-        for n, s0 in zip(rows, starts):
-            s1 = s0 + 1
-            while s1 < p1 - p0 and n_idx[p0 + s1] == n:
-                s1 += 1
-            m0, m1 = int(m_idx[p0 + s0]), int(m_idx[p0 + s1 - 1]) + 1
-            Vs = V[s0:s1]                                   # pairs (n, m0..m1-1)
-            k = m1 - m0 - (1 if m1 - 1 == n else 0)         # the diagonal pair once
-            if store_phil:
-                phiL_n, phiL_m = phiL[n], phiL[m0:m0 + k]
-            else:
-                cols = np.append(np.arange(m0, m0 + k), n)
-                cp.matmul(st['Mk'][:, cols].T, phiC, out=rows_buf[:k + 1])
-                phiL_n, phiL_m = rows_buf[k], rows_buf[:k]
-            cp.multiply(phiL_n[None], Vs, out=scratch[:s1 - s0])
-            W[m0:m1] += scratch[:s1 - s0]                   # W_m += phiL_n V_nm
-            if k > 0:
-                cp.multiply(phiL_m, Vs[:k], out=scratch[:k])
-                W[n] += scratch[:k].sum(axis=0)             # W_n += phiL_m V_nm
+        target, pair, src = pair_terms(jj, ii, p0, p1)
+        if store_phil:
+            S = st['phiL']
+        else:                                               # the batch's phiL rows only
+            rows, src = np.unique(src, return_inverse=True)
+            S = st['Mk'][:, cp.asarray(rows)].T @ st['phiC']
+        st['sums'].add(st['W'], st['phiC'], st['phiC'], st['j'], st['i'], p0, p1, S, st['ones'],
+                       target, pair, src)
 
     _, states = run(devices, setup, work, list(lib.prange(0, npair, blk)))
     parts = [st['W'] for st in states]

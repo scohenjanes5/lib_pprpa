@@ -144,8 +144,12 @@ def test_pairing_force_matches_aft(system, mult, store_phil, pairs_per_batch, mo
     one = pf.pairing_k_force_lowrank(cell, cell.mesh, C, M, store_phil=True)
     if pairs_per_batch is not None:
         ngrid = int(np.prod(cell.mesh))
-        # plan_budget keeps 512 MB back; the rebuilt rows take one more row
-        budget = ((pairs_per_batch + 0.5) * (pf.EXCHANGE_FFT_BYTES + 8) + 8) * ngrid + 512 * 1024**2
+        # plan_budget keeps 512 MB back; each rank holds phiC, W and a stored phiL (rank rows),
+        # and a rebuilt phiL takes two rows per pair at most
+        r = np.count_nonzero(np.abs(M).max(axis=0))
+        held = 8 * (C.shape[1] + r + (r if store_phil else 0))
+        per_pair = pf.EXCHANGE_FFT_BYTES + (0 if store_phil else 16)
+        budget = ((pairs_per_batch + 0.5) * per_pair + held) * ngrid + 512 * 1024**2
         monkeypatch.setattr(pf, "free_bytes", lambda: int(budget))
     got = pf.pairing_k_force_lowrank(cell, cell.mesh, C, M, store_phil=store_phil)
     assert np.abs(got - ref).max() < 1e-6 * np.abs(ref).max()
