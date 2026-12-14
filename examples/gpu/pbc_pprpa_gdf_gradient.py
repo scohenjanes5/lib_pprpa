@@ -79,7 +79,6 @@ gpu_df.is_gamma_point = True
 # gpu4pyscf's build of the cderi, kept in host memory as gpu4pyscf keeps it, into a store that
 # also keeps the metric factor the gradient's density fit needs (gpu_df.build() keeps none, and
 # Gradients refuses its cderi).  device_bytes puts the first rows on the GPU instead.
-gpu_df._j_only = False
 build_tiered_gdf(gpu_df, host_bytes=np.inf)
 
 gpu_mf = gdft.KRKS(cell, kpts=kpts, xc=xc)
@@ -116,14 +115,10 @@ print('state %d energy %20.10f Ha' % (state, mf.e_tot + sign * omega[state]))
 
 # Hand the GPU density fitting and grids to the gradient so it does not build
 # a second copy.  cphf_conv_tol 1e-4 is enough for forces at this scale; the
-# error it leaves is far below any sensible convergence criterion.  Raise
-# cphf_max_cycle as well: the class default of 20 is aimed at molecules and a
-# defect supercell needs more, and lib.krylov raises rather than warning when
-# it runs out of cycles.
+# error it leaves is far below any sensible convergence criterion.
 grad = Gradients(pp, mf, mult=mult, state=state,
                  gpu_df=gpu_df, gpu_grids=gpu_mf.grids)
 grad.cphf_conv_tol = 1e-4
-grad.cphf_max_cycle = 100
 de = grad.kernel()
 
 force = -de * HARTREE2EV / BOHR
@@ -143,7 +138,6 @@ if len(force) > 6:
 grad2 = Gradients(pp, mf, mult=mult, state=state,
                   gpu_df=gpu_df, gpu_grids=gpu_mf.grids)
 grad2.cphf_conv_tol = 1e-4
-grad2.cphf_max_cycle = 100
 grad2.cphf_x0 = grad.cphf_x0
 de2 = grad2.kernel()
 print('warm-started gradient differs by %.3e Ha/Bohr'

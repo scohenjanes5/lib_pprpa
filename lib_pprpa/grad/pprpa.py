@@ -190,10 +190,7 @@ def make_rdm1_relaxed_rhf_pprpa(
             exchange contractions of the active pair density X + Y (a stack
             of one (nao, nao) matrix; one entry per matrix returned).  This
             avoids reconstructing full-system three-index factors when the
-            solver uses a compact active space.  A callback with a true
-            ``accepts_ket`` attribute is called as ``pair_get_k(dms, hermi,
-            ket=orbp)`` and returns ``K @ orbp`` (nao, nact): only those
-            columns are ever used.
+            solver uses a compact active space.
         pair_k: optional K[X + Y] @ orbp (nao, nact), the exchange of the active
             pair density on the active orbitals, when the caller already has it;
             pair_get_k is then not called.
@@ -271,18 +268,13 @@ def make_rdm1_relaxed_rhf_pprpa(
             pair_dms = (orba @ vir_x_mat @ orba.T + orbi @ occ_y_mat @ orbi.T)[None]
             if pair_get_k is None:
                 pair_k = mf.get_k(dm=pair_dms, hermi=hermi)[0] @ orbp
-            elif getattr(pair_get_k, 'accepts_ket', False):
-                pair_k = pair_get_k(pair_dms, hermi=hermi, ket=orbp)[0]
             else:
                 pair_k = pair_get_k(pair_dms, hermi=hermi)[0] @ orbp
         xy_eri = mf.mo_coeff.T @ pair_k
     else:
         if nfrozen_occ > 0 or nfrozen_vir > 0 or pprpa.Lpq is None:
-            # A periodic GDF solver has the same Lpq algebra as molecular DF,
-            # but its factors must be reconstructed with the periodic metric.
-            # Falling through to get_pyscf_input_mol used to silently replace
-            # the periodic operator whenever a frozen orbital was present (or
-            # after Davidson released the full Lpq tensor).
+            # a periodic GDF solver has the molecular DF algebra, its factors rebuilt with the
+            # periodic metric
             if hasattr(mf, 'cell'):
                 _, mo_ene_full, Lpq_full = pyscf_util.get_pyscf_input_sc(mf)
             else:
@@ -401,17 +393,17 @@ def make_rdm1_relaxed_rhf_pprpa(
 
     log = logger.new_logger(mf)
 
-    # The Krylov vectors are small, (nvir_all, nocc_all), but the intermediates
-    # are (nao, nao).  On the periodic GPU path that is a large array crossing
-    # the bus twice per iteration, so when the response accepts device arrays
-    # keep the orbitals resident and do both transforms there; only the small
-    # vectors move.  The NumPy path below is the original one and the
-    # arithmetic is identical either way.
+    # A response that accepts device arrays keeps the (nao, nao) intermediates on the device;
+    # only the (nvir_all, nocc_all) Krylov vectors cross the bus.
     use_device = getattr(vresp, 'accepts_device_arrays', False)
     if use_device:
-        import cupy
-        orbA_gpu = cupy.asarray(orbA)
-        orbI_gpu = cupy.asarray(orbI)
+        import cupy as xp
+        to_host = xp.asnumpy
+    else:
+        xp = np
+        to_host = np.asarray
+    orbA_x = xp.asarray(orbA)
+    orbI_x = xp.asarray(orbI)
     nresponse = [0]
     # the last response: its x and the occupied-occupied block orbI^T V[x] (nocc_all, nocc_all)
     last = {}
@@ -420,27 +412,16 @@ def make_rdm1_relaxed_rhf_pprpa(
         nresponse[0] += 1
         shape = (nvir + nfrozen_vir, nocc + nfrozen_occ)
         last['x'] = np.array(x, copy=True).ravel()
-        if use_device:
-            cross = orbA_gpu @ (cupy.asarray(x.reshape(shape)) * 2)
-            dm = cross @ orbI_gpu.T
-            if accepts_cross:
-                v1 = vresp(dm + dm.T, ket=orbI_gpu, cross=cross)
-            elif accepts_ket:
-                v1 = vresp(dm + dm.T, ket=orbI_gpu)
-            else:
-                v1 = vresp(dm + dm.T) @ orbI_gpu
-            last['II'] = cupy.asnumpy(orbI_gpu.T @ v1)
-            return cupy.asnumpy(orbA_gpu.T @ v1).ravel()
-        cross = orbA @ (x.reshape(shape) * 2)
-        dm = cross @ orbI.T
+        cross = orbA_x @ (xp.asarray(x.reshape(shape)) * 2)
+        dm = cross @ orbI_x.T
         if accepts_cross:
-            v1 = vresp(dm + dm.T, ket=orbI, cross=cross)
+            v1 = vresp(dm + dm.T, ket=orbI_x, cross=cross)
         elif accepts_ket:
-            v1 = vresp(dm + dm.T, ket=orbI)
+            v1 = vresp(dm + dm.T, ket=orbI_x)
         else:
-            v1 = vresp(dm + dm.T) @ orbI
-        last['II'] = orbI.T @ v1
-        return (orbA.T @ v1).ravel()
+            v1 = vresp(dm + dm.T) @ orbI_x
+        last['II'] = to_host(orbI_x.T @ v1)
+        return to_host(orbA_x.T @ v1).ravel()
 
     def fvind_II(x):
         '''orbI^T V[x] orbI of the CPHF density 2 (orbA x orbI^T + h.c.): scipy's GMRES checks
@@ -567,7 +548,7 @@ def make_rdm1_relaxed_warm(pprpa_grad, mf, xy, mult, **kwargs):
 
 
 class Gradients(rhf_grad.Gradients):
-    # GMRES raises past it; NV63 and NV215 converge to 1e-8 in 16-18 responses
+    # response evaluations of the CPHF GMRES solve; RuntimeError past it
     cphf_max_cycle = 100
     cphf_conv_tol = 1e-8
     # The CPHF warm start of the drivers that use make_rdm1_relaxed_warm: the AO-basis

@@ -1,53 +1,12 @@
-"""Batched Becke-grid XC nuclear gradient for periodic pp-RPA gradients.
+"""Becke-grid XC nuclear gradient of the pp-RPA relaxed density (periodic, Gamma point).
 
-Adapted from ``gpu4pyscf.pbc.grad.krks`` under the Apache License 2.0.
-
-``get_vxc_full_response_multi`` below is a batched counterpart of the released
-``gpu4pyscf.pbc.grad.krks.get_vxc_full_response``.  It lives here rather than
-being imported from gpu4pyscf because the batched form is not part of any
-released gpu4pyscf, whereas every routine it calls is.  The per-grid-point
-arithmetic is copied from upstream unchanged, so each returned gradient equals
-the corresponding single-density ``get_vxc_full_response`` result.
-
-Why lib_pprpa needs a batched form
-----------------------------------
-``grad_utils_gpu_pbc.relaxed_xc_gradient`` differentiates the ground-state XC
-gradient along the relaxed density by central differences, so it needs the full
-response for three densities: ``D``, ``D + eps*P`` and ``D - eps*P``.  With the
-upstream routine that is six full grid passes, five of which repeat work that
-does not depend on the density at all.
-
-Differences from upstream ``get_vxc_full_response``
----------------------------------------------------
-1. Signature.  Upstream takes a single ``dm_kpts`` and returns one
-   ``(natm, 3)`` array.  This takes a sequence ``dms`` and returns a list of
-   ``(natm, 3)`` arrays in the same order.
-
-2. One grid pass instead of two.  Upstream loops over the grid twice: once at
-   ``ao_deriv`` to accumulate the Becke weight-derivative term, and again at
-   ``ao_deriv + 1`` for the orbital response and the density part of the grid
-   response.  Here there is a single loop at ``ao_deriv + 1``.  The components
-   ``ao_ks[:, :4]`` (``ao_ks[:, 0]`` for LDA) already present in that block are
-   exactly what upstream's first pass consumed, so the weight term is
-   accumulated in the same loop.  This halves the number of passes even for a
-   single density.
-
-3. One ``eval_xc_eff`` call instead of two.  Upstream evaluates the functional
-   with ``deriv=0`` in the first pass to obtain ``exc`` and again with
-   ``deriv=1`` in the second to obtain ``vxc``.  Here a single ``deriv=1`` call
-   returns both.
-
-4. The Becke weight derivative does not depend on the density, so
-   ``get_becke_weight_derivative`` is evaluated once per grid block and shared
-   across every density in ``dms``, instead of once per density.
-
-5. Upstream's separate ``GGA`` and ``MGGA`` branches are merged into one, with
-   the ``wv[4]`` tau scaling and the ``_tau_grad_dot_`` term applied only for
-   MGGA.  The arithmetic in each case is upstream's.
-
-Nothing else differs.  ``BeckeGrids.block_loop`` partitions the grid with a
-fixed block size, so the blocks - and hence the reduction order of every
-accumulated term - are identical to upstream's second pass.
+``relaxed_xc_gradient_becke`` differentiates gpu4pyscf's full-response XC gradient (Becke weight
+and grid-coordinate response included) along the relaxed density by a central difference; its
+three densities take one grid pass of ``get_vxc_full_response_multi``, adapted from
+``gpu4pyscf.pbc.grad.krks.get_vxc_full_response`` (Apache License 2.0): a sequence of densities,
+the weight term accumulated in the ``ao_deriv + 1`` pass, one ``eval_xc_eff(deriv=1)`` call,
+the weight derivative shared by all densities and the GGA/MGGA branches merged.  The per-point
+arithmetic and the block order are upstream's.
 """
 
 # Copyright 2025 The PySCF Developers. All Rights Reserved.
@@ -64,13 +23,14 @@ accumulated term - are identical to upstream's second pass.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import cupy as cp
 from gpu4pyscf.pbc.dft import BeckeGrids
 from gpu4pyscf.pbc.dft.gen_grid import get_becke_weight_derivative
 from gpu4pyscf.pbc.grad import krhf as krhf_grad
 from gpu4pyscf.pbc.grad.krks import _d1_dot_, _gga_grad_sum_, _tau_grad_dot_
 
-__all__ = ['get_vxc_full_response_multi']
+__all__ = ['get_vxc_full_response_multi', 'relaxed_xc_gradient_becke']
 
 
 def get_vxc_full_response_multi(ni, cell, grids, xc_code, dms, kpts, hermi=1):
@@ -102,21 +62,18 @@ def get_vxc_full_response_multi(ni, cell, grids, xc_code, dms, kpts, hermi=1):
     dvmat = [cp.zeros((nkpts, 3, nao, nao), dtype=dm.dtype) for dm in dms]
 
     g1 = 0
-    # Difference 2: a single pass at ao_deriv+1.  ao_ks[:, :4] supplies
-    # everything upstream's separate first pass needed, and the higher
-    # components feed the orbital response.
+    # one pass at ao_deriv+1: ao_ks[:, :4] is what upstream's separate first pass used
     for ao_ks, weight, coords in ni.block_loop(cell, grids, ao_deriv + 1, kpts):
         g0, g1 = g1, g1 + weight.size
         i_atom = int(grids.supatm_to_atm_idx[grids.supatm_idx[g0]])
         assert cp.max(cp.abs(grids.supatm_to_atm_idx[grids.supatm_idx[g0:g1]] - i_atom)) == 0
-        # Difference 4: density-independent, so computed once per block and
-        # shared by every dm rather than once per dm.
+        # density-independent: once per block for every dm
         dweight_dA = get_becke_weight_derivative(grids, natm, (g0, g1))
 
         for n, dm in enumerate(dms):
             if xctype == 'LDA':
                 rho = ni.eval_rho(cell, ao_ks[:, 0], dm, xctype=xctype, hermi=hermi)
-                # Difference 3: one deriv=1 call returns exc and vxc together.
+                # one deriv=1 call returns exc and vxc together
                 exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype, spin=0)[:2]
                 rho0 = rho if rho.ndim == 1 else rho[0]
                 de_w[n] += cp.einsum("Adg->Ad", dweight_dA * (rho0 * exc))
@@ -126,7 +83,7 @@ def get_vxc_full_response_multi(ni, cell, grids, xc_code, dms, kpts, hermi=1):
                     vtmp = _d1_dot_(ao_ks[kn, 1:4], aow[kn])
                     dvmat[n][kn] += vtmp
                     de_rho[n][i_atom] += cp.einsum('xij,ji->x', vtmp, dm[kn]) * 2
-            else:  # Difference 5: upstream's GGA and MGGA branches merged
+            else:  # upstream's GGA and MGGA branches merged
                 rho = ni.eval_rho(cell, ao_ks[:, :4], dm, xctype=xctype, hermi=hermi)
                 exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype, spin=0)[:2]
                 rho0 = rho[0]
@@ -152,3 +109,32 @@ def get_vxc_full_response_multi(ni, cell, grids, xc_code, dms, kpts, hermi=1):
         exc += de_w[n].get()
         out.append(exc)
     return out
+
+
+def relaxed_xc_gradient_becke(mf, dm0, dm1, density_epsilon):
+    '''(natm, 3) NumPy: the nuclear derivative of E_xc[dm0] + dE_xc/dD[dm1] on mf's Becke grids,
+    grid response included, the dm1 derivative a central difference of step density_epsilon.
+
+    mf : gpu4pyscf Gamma-point KRKS on ``BeckeGrids``.
+    dm0 : (nao, nao) reference density; dm1 : (nao, nao) relaxed density, symmetrised here.
+    '''
+    grids = mf.grids
+    if not isinstance(grids, BeckeGrids):
+        raise TypeError('relaxed_xc_gradient_becke needs BeckeGrids')
+    kpts = np.asarray(mf.kpts).reshape(-1, 3)
+    if len(kpts) != 1 or abs(kpts).max() > 0:
+        raise NotImplementedError('relaxed_xc_gradient_becke is Gamma-point only')
+    density_epsilon = float(density_epsilon)
+    if not np.isfinite(density_epsilon) or density_epsilon <= 0:
+        raise ValueError('density_epsilon must be finite and positive')
+    if grids.coords is None:
+        grids.build()
+    dm0 = cp.asarray(dm0)
+    dm1 = cp.asarray(dm1)
+    if dm0.shape != dm1.shape or dm0.ndim != 2:
+        raise ValueError('expected one (nao, nao) reference density and one AO response')
+    dm0 = dm0[None]
+    p = ((dm1 + dm1.T.conj()) * 0.5)[None] * density_epsilon
+    g0, gp, gm = get_vxc_full_response_multi(
+        mf._numint, mf.cell, grids, mf.xc, [dm0, dm0 + p, dm0 - p], kpts, hermi=1)
+    return g0 + (gp - gm) / (2 * density_epsilon)
